@@ -177,18 +177,18 @@ Ecco i dati reali (ora italiana, best-odds EU, probabilità no-vig, coppia Over/
 
 {testo_dati}
 
-Scrivi una sintesi finale molto concisa per Telegram (massimo 8 righe, niente asterischi markdown):
-1. I 2-3 match più equilibrati o interessanti incrociando quote e forma.
-2. Eventuali margini molto bassi o negativi.
+Scrivi un messaggio Telegram semplicissimo e leggibile in 3 secondi (niente asterischi markdown, niente percentuali, niente margini):
+- Dividi per campionato (es. SERIE A, PREMIER LEAGUE, NHL, SHL, LIIGA).
+- Per ogni partita usa una sola riga: Squadra A - Squadra B | 1: quota  X: quota  2: quota
+- Alla fine aggiungi solo "Top 2 gare interessanti:" con una riga brevissima ciascuna.
 Non inventare dati non presenti sopra."""
-    resp = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
-    oggi_str = datetime.now(FUSO_IT).strftime("%d/%m/%Y")
-    messaggio = (
-        f"📊 REPORT PRE-MATCH {oggi_str}\n\n"
-        f"{testo_dati}\n\n"
-        f"💡 Sintesi:\n{resp.text.strip()}\n\n"
-        f"Crediti Odds API rimasti: {crediti_rimasti}"
-    )
+resp = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
+oggi_str = datetime.now(FUSO_IT).strftime("%d/%m/%Y")
+messaggio = (
+    f"REPORT {oggi_str}\n\n"
+    f"{resp.text.strip()}\n\n"
+    f"Crediti: {crediti_rimasti}"
+)
 
 print(messaggio)
 
