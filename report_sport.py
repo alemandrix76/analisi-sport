@@ -23,10 +23,19 @@ TG_CHAT_ID = get_secret("TELEGRAM_CHAT_ID")
 FUSO_IT = ZoneInfo("Europe/Rome")
 ORA_UTC = datetime.now(timezone.utc)
 
- [
-    {"nome": "Serie A", "odds_key": "soccer_italy_serie_a", "api_football_id": 135},
-    {"nome": "Premier League", "odds_key": "soccer_epl", "api_football_id": 39},
-    {"nome": "NHL", "odds_key": "icehockey_nhl", "api_football_id": None},
+ [Scrivi un messaggio Telegram semplicissimo e leggibile in 3 secondi (niente asterischi markdown, niente percentuali, niente margini):
+- Dividi per campionato (es. SERIE A, PREMIER LEAGUE, NHL, SHL, LIIGA).
+- Per ogni partita usa una sola riga: Squadra A - Squadra B | 1: quota  X: quota  2: quota
+- Alla fine aggiungi solo "Top 2 gare interessanti:" con una riga brevissima ciascuna.
+Non inventare dati non presenti sopra."""
+resp = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
+oggi_str = datetime.now(FUSO_IT).strftime("%d/%m/%Y")
+messaggio = (
+    f"REPORT {oggi_str}\n\n"
+    f"{resp.text.strip()}\n\n"
+    f"Crediti: {crediti_rimasti}"
+)
+    
 ]
 
 def carica_classifica_calcio(league_id):
