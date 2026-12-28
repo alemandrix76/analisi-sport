@@ -23,7 +23,7 @@ TG_CHAT_ID = get_secret("TELEGRAM_CHAT_ID")
 FUSO_IT = ZoneInfo("Europe/Rome")
 ORA_UTC = datetime.now(timezone.utc)
 
-CAMPIONATI = [
+ [
     {"nome": "Serie A", "odds_key": "soccer_italy_serie_a", "api_football_id": 135},
     {"nome": "Premier League", "odds_key": "soccer_epl", "api_football_id": 39},
     {"nome": "NHL", "odds_key": "icehockey_nhl", "api_football_id": None},
