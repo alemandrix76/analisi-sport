@@ -25,7 +25,9 @@ ORA_UTC = datetime.now(timezone.utc)
 CSV_FILE = "storico_giocate.csv"
 
 # --- PARAMETRI MOTORE +EV (PASSO 1 + 2 + 3) ---
-MIN_QUOTA = 1.55
+MIN_QUOTA = 1.40
+MAX_QUOTA = 4.50
+BOOKMAKER_WHITELIST = ["bet365"]
 MIN_EV = 0.02
 MAX_EV = 0.15
 KELLY_FRACTION = 0.25
@@ -434,9 +436,10 @@ for camp in CAMPIONATI:
         num_esiti = len(fair_probs)
         tipo_mercato = "1X2" if num_esiti == 3 else "ML (OT incl.)"
         best_soft = estrai_migliori_soft(p["bookmakers"], num_esiti)
-
+                
         for esito, (quota_soft, bm_name) in best_soft.items():
-            if esito not in fair_probs or quota_soft < MIN_QUOTA:
+            bm_ok = any(b in bm_name.lower() for b in BOOKMAKER_WHITELIST)
+            if esito not in fair_probs or not bm_ok or not (MIN_QUOTA <= quota_soft <= MAX_QUOTA):
                 continue
 
             prob_reale = fair_probs[esito]
