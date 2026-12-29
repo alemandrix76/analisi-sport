@@ -2,7 +2,8 @@ name: Report Sport Giornaliero
 
 on:
   schedule:
-    - cron: "0 8 * * *"
+    - cron: '30 8 * * *'   # 09:30 ora italiana (CET)
+    - cron: '30 16 * * *'  # 17:30 ora italiana (CET)
   workflow_dispatch:
 
 permissions:
