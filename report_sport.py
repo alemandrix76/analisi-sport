@@ -2,7 +2,6 @@ import os
 import requests
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
-from google import genai
 
 def get_secret(name):
     val = os.getenv(name)
@@ -16,12 +15,18 @@ def get_secret(name):
 
 ODDS_KEY = get_secret("THE_ODDS_API_KEY")
 APISPORTS_KEY = get_secret("APISPORTS_KEY")
-GEMINI_KEY = get_secret("GEMINI_API_KEY")
 TG_TOKEN = get_secret("TELEGRAM_TOKEN")
 TG_CHAT_ID = get_secret("TELEGRAM_CHAT_ID")
 
 FUSO_IT = ZoneInfo("Europe/Rome")
 ORA_UTC = datetime.now(timezone.utc)
+
+# --- PARAMETRI MOTORE +EV (PASSO 1) ---
+MIN_QUOTA = 1.55          # Filtro anti-trappola (niente favorite basse)
+MIN_EV = 0.02             # Valore atteso minimo (+2.0%)
+KELLY_FRACTION = 0.25     # Quarter-Kelly per gestione cassa prudente
+MAX_STAKE_PCT = 5.0       # Tetto massimo di sicurezza per singola giocata (% bankroll)
+SHARP_BOOKMAKER = "pinnacle"
 
 CAMPIONATI = [
     {"nome": "Serie A", "odds_key": "soccer_italy_serie_a", "api_football_id": 135},
@@ -30,7 +35,6 @@ CAMPIONATI = [
     {"nome": "SHL", "odds_key": "icehockey_sweden_hockey_league", "api_football_id": None},
     {"nome": "Liiga", "odds_key": "icehockey_liiga", "api_football_id": None},
 ]
-    
 
 
 def carica_classifica_calcio(league_id):
@@ -47,20 +51,18 @@ def carica_classifica_calcio(league_id):
         )
         payload = r.json()
         if r.status_code != 200 or payload.get("errors"):
-            print(f"[API-Sports] league={league_id} stagione={stagione} -> {payload.get('errors') or r.status_code}")
             return {}
         data = payload.get("response", [])
         if not data:
-            print(f"[API-Sports] Nessun dato per league={league_id}, stagione={stagione}")
             return {}
         tabella = data[0]["league"]["standings"][0]
         return {
             row["team"]["name"].lower(): (row["rank"], row["points"], row.get("form") or "-")
             for row in tabella
         }
-    except Exception as e:
-        print(f"[API-Sports] Errore: {e}")
+    except Exception:
         return {}
+
 
 def trova_stats(nome_team, mappa):
     t = nome_team.lower()
@@ -71,43 +73,59 @@ def trova_stats(nome_team, mappa):
             return v
     return None
 
-def estrai_migliori_mercati(bookmakers):
-    h2h = {}
-    # Dizionario per linea: {point: {"Over": (quota, bm), "Under": (quota, bm)}}
-    totals_by_point = {}
+
+def calcola_fair_probs_pinnacle(bookmakers):
+    """Estrae le quote h2h di Pinnacle e rimuove l'aggio (de-vigging proporzionale)."""
     for bm in bookmakers:
+        if bm.get("key") == SHARP_BOOKMAKER:
+            for m in bm.get("markets", []):
+                if m.get("key") == "h2h":
+                    outcomes = m.get("outcomes", [])
+                    if not outcomes:
+                        return None
+                    inv_sum = sum(1.0 / o["price"] for o in outcomes if o["price"] > 0)
+                    if inv_sum <= 0:
+                        return None
+                    return {
+                        o["name"]: (1.0 / o["price"]) / inv_sum
+                        for o in outcomes
+                        if o["price"] > 0
+                    }
+    return None
+
+
+def estrai_migliori_soft(bookmakers):
+    """Trova la miglior quota h2h escludendo Pinnacle."""
+    best = {}
+    for bm in bookmakers:
+        if bm.get("key") == SHARP_BOOKMAKER:
+            continue
         bm_name = bm["title"]
         for m in bm.get("markets", []):
-            if m["key"] == "h2h":
-                for o in m["outcomes"]:
+            if m.get("key") == "h2h":
+                for o in m.get("outcomes", []):
                     n, p = o["name"], o["price"]
-                    if n not in h2h or p > h2h[n][0]:
-                        h2h[n] = (p, bm_name)
-            elif m["key"] == "totals":
-                for o in m["outcomes"]:
-                    pt = o.get("point")
-                    side = o.get("name")  # "Over" o "Under"
-                    if pt is None or side not in ("Over", "Under"):
-                        continue
-                    slot = totals_by_point.setdefault(pt, {})
-                    if side not in slot or o["price"] > slot[side][0]:
-                        slot[side] = (o["price"], bm_name)
+                    if n not in best or p > best[n][0]:
+                        best[n] = (p, bm_name)
+    return best
 
-    # Sceglie la coppia Over/Under completa con le due quote più vicine tra loro (linea principale)
-    coppia_ou = None
-    coppie_complete = [
-        (pt, d["Over"], d["Under"])
-        for pt, d in totals_by_point.items()
-        if "Over" in d and "Under" in d
-    ]
-    if coppie_complete:
-        pt, ov, un = min(coppie_complete, key=lambda x: abs(x[1][0] - x[2][0]))
-        coppia_ou = (pt, ov, un)
 
-    return h2h, coppia_ou
+def calcola_quarter_kelly(prob, quota):
+    """Restituisce lo stake consigliato in percentuale del bankroll."""
+    b = quota - 1.0
+    if b <= 0:
+        return 0.0
+    ev = (prob * quota) - 1.0
+    if ev <= 0:
+        return 0.0
+    kelly = (ev / b) * KELLY_FRACTION * 100.0
+    return min(kelly, MAX_STAKE_PCT)
 
-sezioni = []
+
 crediti_rimasti = "?"
+giocate_ev = []
+partite_analizzate = 0
+partite_con_pinnacle = 0
 
 for camp in CAMPIONATI:
     r = requests.get(
@@ -115,7 +133,7 @@ for camp in CAMPIONATI:
         params={
             "apiKey": ODDS_KEY,
             "regions": "eu",
-            "markets": "h2h,totals",
+            "markets": "h2h",
             "oddsFormat": "decimal",
         },
         timeout=15,
@@ -127,69 +145,80 @@ for camp in CAMPIONATI:
         continue
 
     classifica = carica_classifica_calcio(camp["api_football_id"])
-    righe_camp = []
 
     for p in r.json():
         start_dt = datetime.fromisoformat(p["commence_time"].replace("Z", "+00:00"))
         if start_dt <= ORA_UTC or not p.get("bookmakers"):
             continue
 
-        casa, trasferta = p["home_team"], p["away_team"]
-        orario_it = start_dt.astimezone(FUSO_IT).strftime("%d/%m %H:%M")
-        h2h, coppia_ou = estrai_migliori_mercati(p["bookmakers"])
-        if not h2h:
+        partite_analizzate += 1
+        fair_probs = calcola_fair_probs_pinnacle(p["bookmakers"])
+        if not fair_probs:
             continue
 
-        somma_impl = sum(1.0 / q for q, _ in h2h.values())
-        margine = (somma_impl - 1.0) * 100
-        esiti_txt = " | ".join(
-            f"{n}: {q:.2f} ({bm}) {(1/q)/somma_impl*100:.0f}%"
-            for n, (q, bm) in h2h.items()
-        )
+        partite_con_pinnacle += 1
+        best_soft = estrai_migliori_soft(p["bookmakers"])
+        casa, trasferta = p["home_team"], p["away_team"]
+        orario_it = start_dt.astimezone(FUSO_IT).strftime("%d/%m %H:%M")
 
-        blocco = f"• {casa} - {trasferta} ({orario_it})\n  1X2/ML: {esiti_txt}\n  Margine best-odds: {margine:.2f}%"
+        for esito, (quota_soft, bm_name) in best_soft.items():
+            if esito not in fair_probs:
+                continue
+            if quota_soft < MIN_QUOTA:
+                continue
 
-        if coppia_ou:
-            pt, (q_ov, bm_ov), (q_un, bm_un) = coppia_ou
-            blocco += f"\n  O/U {pt}: Over {q_ov:.2f} ({bm_ov}) | Under {q_un:.2f} ({bm_un})"
+            prob_reale = fair_probs[esito]
+            quota_fair = 1.0 / prob_reale
+            ev = (prob_reale * quota_soft) - 1.0
 
-        st_c = trova_stats(casa, classifica)
-        st_t = trova_stats(trasferta, classifica)
-        if st_c or st_t:
-            c_txt = f"{casa} {st_c[0]}° ({st_c[1]}pt, {st_c[2]})" if st_c else f"{casa} n/d"
-            t_txt = f"{trasferta} {st_t[0]}° ({st_t[1]}pt, {st_t[2]})" if st_t else f"{trasferta} n/d"
-            blocco += f"\n  Forma: {c_txt} | {t_txt}"
+            if ev >= MIN_EV:
+                stake = calcola_quarter_kelly(prob_reale, quota_soft)
+                st_c = trova_stats(casa, classifica)
+                st_t = trova_stats(trasferta, classifica)
+                forma_txt = ""
+                if st_c and st_t:
+                    forma_txt = f"Classifica: {st_c[0]}° vs {st_t[0]}°"
 
-        righe_camp.append(blocco)
-        if len(righe_camp) >= 3:
-            break
+                giocate_ev.append({
+                    "campionato": camp["nome"].upper(),
+                    "partita": f"{casa} - {trasferta}",
+                    "orario": orario_it,
+                    "esito": esito,
+                    "quota": quota_soft,
+                    "bm": bm_name,
+                    "fair": quota_fair,
+                    "prob": prob_reale * 100.0,
+                    "ev": ev * 100.0,
+                    "stake": stake,
+                    "forma": forma_txt,
+                })
 
-    if righe_camp:
-        sezioni.append(f"🏆 {camp['nome'].upper()}\n" + "\n\n".join(righe_camp))
+# Ordina per valore atteso (+EV) decrescente
+giocate_ev.sort(key=lambda x: x["ev"], reverse=True)
 
-if not sezioni:
-    messaggio = "Nessuna partita pre-match trovata al momento."
-else:
-    testo_dati = "\n\n".join(sezioni)
-    client = genai.Client(api_key=GEMINI_KEY)
-    prompt = f"""Sei un analista sportivo sintetico.
-Ecco i dati reali (ora italiana, best-odds EU, probabilità no-vig, coppia Over/Under principale e, dove disponibile, classifica/forma):
-
-{testo_dati}
-
-Scrivi un messaggio Telegram semplicissimo e leggibile in 3 secondi (niente asterischi markdown, niente percentuali, niente margini):
-- Dividi per campionato (es. SERIE A, PREMIER LEAGUE, NHL, SHL, LIIGA).
-- Per ogni partita usa una sola riga: Squadra A - Squadra B | 1: quota  X: quota  2: quota
-- Alla fine aggiungi solo "Top 2 gare interessanti:" con una riga brevissima ciascuna.
-Non inventare dati non presenti sopra."""
-resp = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
 oggi_str = datetime.now(FUSO_IT).strftime("%d/%m/%Y")
-messaggio = (
-    f"REPORT {oggi_str}\n\n"
-    f"{resp.text.strip()}\n\n"
-    f"Crediti: {crediti_rimasti}"
-)
+righe = [f"REPORT +EV {oggi_str}"]
+righe.append(f"Gare analizzate: {partite_analizzate} (con Pinnacle: {partite_con_pinnacle})")
+righe.append(f"Filtro: quota >= {MIN_QUOTA:.2f} | EV >= +{MIN_EV*100:.0f}%")
+righe.append("")
 
+if not giocate_ev:
+    righe.append("Nessuna giocata con valore (+EV) trovata oggi.")
+    righe.append("Meglio stare fermi che giocare favorite scontate.")
+else:
+    righe.append(f"GIOCATE APPROVATE ({len(giocate_ev)}):")
+    for g in giocate_ev[:10]:  # Massimo 10 per tenere il messaggio pulito
+        righe.append("")
+        righe.append(f"[{g['campionato']}] {g['partita']} ({g['orario']})")
+        righe.append(f"Esito: {g['esito']} @ {g['quota']:.2f} ({g['bm']})")
+        righe.append(f"Fair: {g['fair']:.2f} | EV: +{g['ev']:.1f}% | Stake: {g['stake']:.2f}%")
+        if g["forma"]:
+            righe.append(g["forma"])
+
+righe.append("")
+righe.append(f"Crediti: {crediti_rimasti}")
+
+messaggio = "\n".join(righe)
 print(messaggio)
 
 for i in range(0, len(messaggio), 3900):
