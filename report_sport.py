@@ -24,7 +24,7 @@ FUSO_IT = ZoneInfo("Europe/Rome")
 ORA_UTC = datetime.now(timezone.utc)
 CSV_FILE = "storico_giocate.csv"
 
-# --- PARAMETRI MOTORE +EV (PASSO 1 + 2 + 3) ---
+# --- PARAMETRI MOTORE +EV ---
 MIN_QUOTA = 1.40
 MAX_QUOTA = 4.50
 BOOKMAKER_WHITELIST = ["bet365"]
@@ -33,6 +33,7 @@ MAX_EV = 0.15
 KELLY_FRACTION = 0.25
 MAX_STAKE_PCT = 5.0
 SHARP_BOOKMAKER = "pinnacle"
+DROPPING_ODDS_PCT = 5.0
 
 CAMPIONATI = [
     {"nome": "Serie A", "odds_key": "soccer_italy_serie_a", "api_football_id": 135},
@@ -100,7 +101,7 @@ def carica_classifica_calcio(league_id):
         data = payload.get("response", [])
         if not data:
             return {}, 1.35
-        tabella = data[0]["league"]["standings"][0] 
+        tabella = data[0]["league"]["standings"][0]
         mappa = {}
         tot_gol = 0
         tot_gare = 0
@@ -183,7 +184,6 @@ def conta_infortuni_calcio(league_id, team_id):
         resp = payload.get("response", [])
         if not resp:
             return 0
-        # Considera gli infortuni degli ultimi 10 giorni
         soglia = (oggi - timedelta(days=10)).strftime("%Y-%m-%d")
         giocatori = set()
         for item in resp:
@@ -235,38 +235,64 @@ def is_team_b2b_nhl(nome_team, b2b_set):
 
 
 def calcola_fair_probs_pinnacle(bookmakers):
+    """Restituisce dizionario {esito: (prob_reale, tipo_mercato)} per h2h e totals."""
+    fair = {}
     for bm in bookmakers:
-        if bm.get("key") == SHARP_BOOKMAKER:
-            for m in bm.get("markets", []):
-                if m.get("key") == "h2h":
-                    outcomes = [o for o in m.get("outcomes", []) if o.get("price", 0) > 0]
-                    if len(outcomes) not in (2, 3):
-                        return None
+        if bm.get("key") != SHARP_BOOKMAKER:
+            continue
+        for m in bm.get("markets", []):
+            mkey = m.get("key")
+            if mkey == "h2h":
+                outcomes = [o for o in m.get("outcomes", []) if o.get("price", 0) > 0]
+                if len(outcomes) in (2, 3):
                     inv_sum = sum(1.0 / o["price"] for o in outcomes)
-                    if inv_sum <= 0:
-                        return None
-                    return {
-                        o["name"]: (1.0 / o["price"]) / inv_sum
-                        for o in outcomes
-                    }
-    return None
+                    if inv_sum > 0:
+                        tipo = "1X2" if len(outcomes) == 3 else "ML (OT incl.)"
+                        for o in outcomes:
+                            fair[o["name"]] = ((1.0 / o["price"]) / inv_sum, tipo)
+            elif mkey == "totals":
+                by_point = {}
+                for o in m.get("outcomes", []):
+                    pt = o.get("point")
+                    price = o.get("price", 0)
+                    if pt is not None and price > 0:
+                        by_point.setdefault(float(pt), []).append(o)
+                for pt, outs in by_point.items():
+                    if len(outs) == 2:
+                        inv_sum = sum(1.0 / o["price"] for o in outs)
+                        if inv_sum > 0:
+                            for o in outs:
+                                label = f"{o['name']} {pt:g}"
+                                fair[label] = ((1.0 / o["price"]) / inv_sum, "U/O")
+        break
+    return fair if fair else None
 
 
-def estrai_migliori_soft(bookmakers, num_esiti):
+def estrai_migliori_soft(bookmakers, fair_probs):
+    """Estrae la migliore quota disponibile tra i bookmaker in whitelist per h2h e totals."""
     best = {}
     for bm in bookmakers:
         if bm.get("key") == SHARP_BOOKMAKER:
             continue
-        bm_name = bm["title"]
+        bm_name = bm.get("title", "")
+        if not any(b in bm_name.lower() for b in BOOKMAKER_WHITELIST):
+            continue
         for m in bm.get("markets", []):
-            if m.get("key") == "h2h":
-                outcomes = m.get("outcomes", [])
-                if len(outcomes) != num_esiti:
-                    continue
-                for o in outcomes:
-                    n, p = o["name"], o["price"]
-                    if n not in best or p > best[n][0]:
+            mkey = m.get("key")
+            if mkey == "h2h":
+                for o in m.get("outcomes", []):
+                    n, p = o["name"], o.get("price", 0)
+                    if n in fair_probs and (n not in best or p > best[n][0]):
                         best[n] = (p, bm_name)
+            elif mkey == "totals":
+                for o in m.get("outcomes", []):
+                    pt = o.get("point")
+                    p = o.get("price", 0)
+                    if pt is None or p <= 0:
+                        continue
+                    label = f"{o['name']} {float(pt):g}"
+                    if label in fair_probs and (label not in best or p > best[label][0]):
+                        best[label] = (p, bm_name)
     return best
 
 
@@ -328,21 +354,40 @@ def aggiorna_risultati(storico):
                 continue
 
             sh, sa = scores_map[home], scores_map[away]
-            if sh > sa:
-                vincitore = home
-            elif sa > sh:
-                vincitore = away
-            else:
-                vincitore = "Draw"
-
             quota = float(r["quota"])
             stake = float(r["stake_pct"])
-            if r["esito"] == vincitore:
-                r["stato"] = "WIN"
-                r["profitto_pct"] = f"{stake * (quota - 1.0):.4f}"
+            esito = r["esito"]
+
+            if r.get("tipo") == "U/O" or esito.startswith("Over ") or esito.startswith("Under "):
+                try:
+                    direzione, linea_str = esito.split(" ", 1)
+                    linea = float(linea_str)
+                except ValueError:
+                    continue
+                totale = sh + sa
+                if totale == linea:
+                    r["stato"] = "VOID"
+                    r["profitto_pct"] = "0.0000"
+                elif (direzione == "Over" and totale > linea) or (direzione == "Under" and totale < linea):
+                    r["stato"] = "WIN"
+                    r["profitto_pct"] = f"{stake * (quota - 1.0):.4f}"
+                else:
+                    r["stato"] = "LOSS"
+                    r["profitto_pct"] = f"{-stake:.4f}"
             else:
-                r["stato"] = "LOSS"
-                r["profitto_pct"] = f"{-stake:.4f}"
+                if sh > sa:
+                    vincitore = home
+                elif sa > sh:
+                    vincitore = away
+                else:
+                    vincitore = "Draw"
+
+                if esito == vincitore:
+                    r["stato"] = "WIN"
+                    r["profitto_pct"] = f"{stake * (quota - 1.0):.4f}"
+                else:
+                    r["stato"] = "LOSS"
+                    r["profitto_pct"] = f"{-stake:.4f}"
 
             if r.get("closing_fair"):
                 cf = float(r["closing_fair"])
@@ -377,6 +422,24 @@ def calcola_statistiche(storico):
     }
 
 
+def segmenta_statistiche(storico, campo):
+    gruppi = {}
+    for r in storico:
+        if r.get("stato") not in ("WIN", "LOSS"):
+            continue
+        k = r.get(campo) or "ALTRO"
+        d = gruppi.setdefault(k, {"n": 0, "stake": 0.0, "prof": 0.0, "clv": []})
+        d["n"] += 1
+        d["stake"] += float(r.get("stake_pct") or 0)
+        d["prof"] += float(r.get("profitto_pct") or 0)
+        if r.get("clv_pct") not in ("", None):
+            try:
+                d["clv"].append(float(r["clv_pct"]))
+            except ValueError:
+                pass
+    return gruppi
+
+
 storico = carica_storico()
 chiavi_esistenti = {(r["event_id"], r["esito"]): r for r in storico}
 b2b_nhl = carica_squadre_b2b_nhl()
@@ -397,7 +460,7 @@ for camp in CAMPIONATI:
         params={
             "apiKey": ODDS_KEY,
             "regions": "eu",
-            "markets": "h2h",
+            "markets": "h2h,totals",
             "oddsFormat": "decimal",
         },
         timeout=15,
@@ -425,7 +488,7 @@ for camp in CAMPIONATI:
         casa, trasferta = p["home_team"], p["away_team"]
         orario_it = start_dt.astimezone(FUSO_IT).strftime("%d/%m %H:%M")
 
-        for esito, prob_reale in fair_probs.items():
+        for esito, (prob_reale, _) in fair_probs.items():
             key = (event_id, esito)
             if key in chiavi_esistenti and chiavi_esistenti[key].get("stato") == "PENDING":
                 cf = 1.0 / prob_reale
@@ -433,16 +496,13 @@ for camp in CAMPIONATI:
                 q_orig = float(chiavi_esistenti[key]["quota"])
                 chiavi_esistenti[key]["clv_pct"] = f"{((q_orig / cf) - 1.0) * 100.0:.2f}"
 
-        num_esiti = len(fair_probs)
-        tipo_mercato = "1X2" if num_esiti == 3 else "ML (OT incl.)"
-        best_soft = estrai_migliori_soft(p["bookmakers"], num_esiti)
-                
+        best_soft = estrai_migliori_soft(p["bookmakers"], fair_probs)
+
         for esito, (quota_soft, bm_name) in best_soft.items():
-            bm_ok = any(b in bm_name.lower() for b in BOOKMAKER_WHITELIST)
-            if esito not in fair_probs or not bm_ok or not (MIN_QUOTA <= quota_soft <= MAX_QUOTA):
+            if not (MIN_QUOTA <= quota_soft <= MAX_QUOTA):
                 continue
 
-            prob_reale = fair_probs[esito]
+            prob_reale, tipo_mercato = fair_probs[esito]
             quota_fair = 1.0 / prob_reale
             ev = (prob_reale * quota_soft) - 1.0
 
@@ -534,7 +594,7 @@ righe.append(f"Archivio CSV: +{nuove_salvate} nuove | {chiuse_ora} chiuse oggi")
 righe.append("")
 
 if not giocate_ev:
-    righe.append("Nessuna giocata con valore (+EV) trovata oggi.")
+    righe.append("Nessuna giocata con valore (+EV) trovata oggi su Bet365.")
 else:
     righe.append(f"GIOCATE APPROVATE ({len(giocate_ev)}):")
     for g in giocate_ev[:10]:
@@ -556,13 +616,13 @@ for r in storico:
         continue
     if fi > 1.0 and cf > 1.0:
         drop_pct = ((fi - cf) / fi) * 100.0
-        if drop_pct >= 5.0:
+        if drop_pct >= DROPPING_ODDS_PCT:
             alerts.append((drop_pct, f"[{r.get('campionato')}] {r.get('partita')} | {r.get('esito')}: {fi:.2f} -> {cf:.2f} (-{drop_pct:.1f}%)"))
 
 if alerts:
     alerts.sort(key=lambda x: x[0], reverse=True)
     righe.append("")
-    righe.append("ALERT DROPPING ODDS (>=5%):")
+    righe.append(f"ALERT DROPPING ODDS (>={DROPPING_ODDS_PCT:g}%):")
     for _, txt in alerts[:10]:
         righe.append(txt)
 
@@ -577,6 +637,16 @@ else:
     righe.append(f"Chiuse: {stats['chiuse']} ({stats['vinte']}V / {stats['perse']}P) | Win: {stats['win_rate']:.1f}%")
     righe.append(f"Profitto: {stats['profitto']:+.2f}% bankroll | ROI: {stats['roi']:+.1f}%")
     righe.append(f"CLV medio: {clv_txt} | Aperte: {pending_tot}")
+
+    for titolo, campo in (("PER CAMPIONATO:", "campionato"), ("PER MERCATO:", "tipo")):
+        seg = segmenta_statistiche(storico, campo)
+        if seg:
+            righe.append("")
+            righe.append(titolo)
+            for k, d in sorted(seg.items()):
+                roi_k = (d["prof"] / d["stake"] * 100.0) if d["stake"] > 0 else 0.0
+                clv_k = f"{sum(d['clv'])/len(d['clv']):+.2f}%" if d["clv"] else "n/d"
+                righe.append(f"- {k}: {d['n']} chiusi | ROI: {roi_k:+.1f}% | CLV: {clv_k}")
 
 righe.append("")
 righe.append(f"Crediti: {crediti_rimasti}")
