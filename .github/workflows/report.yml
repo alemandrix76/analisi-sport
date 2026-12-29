@@ -4,6 +4,7 @@ on:
   schedule:
    
     - cron: '30 16 * * *'  # 17:30 ora italiana (CET)
+    - cron: '0 11 * * 6,0'  # 12:00 solo sab e dom (CET)
   workflow_dispatch:
 
 permissions:
