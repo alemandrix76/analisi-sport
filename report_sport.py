@@ -38,9 +38,7 @@ DROPPING_ODDS_PCT = 5.0
 CAMPIONATI = [
     {"nome": "Serie A", "odds_key": "soccer_italy_serie_a", "api_football_id": 135},
     {"nome": "Premier League", "odds_key": "soccer_epl", "api_football_id": 39},
-    {"nome": "NHL", "odds_key": "icehockey_nhl", "api_football_id": None},
-    {"nome": "SHL", "odds_key": "icehockey_sweden_hockey_league", "api_football_id": None},
-    {"nome": "Liiga", "odds_key": "icehockey_liiga", "api_football_id": None},
+    {"nome": "Bundesliga", "odds_key": "soccer_germany_bundesliga", "api_football_id": 78},
 ]
 
 CSV_FIELDS = [
@@ -60,7 +58,7 @@ CSV_FIELDS = [
     "closing_fair",
     "ev_pct",
     "stake_pct",
-    "stato",          # PENDING / WIN / LOSS / VOID
+    "stato",          # PENDING / WIN / LOSS / HALF_WIN / HALF_LOSS / VOID
     "profitto_pct",
     "clv_pct",
 ]
@@ -197,45 +195,8 @@ def conta_infortuni_calcio(league_id, team_id):
         return None
 
 
-def carica_squadre_b2b_nhl():
-    """Restituisce l'insieme delle squadre NHL che hanno giocato ieri (API pubblica NHL)."""
-    ieri = (datetime.now(FUSO_IT) - timedelta(days=1)).strftime("%Y-%m-%d")
-    squadre_ieri = set()
-    try:
-        r = requests.get(f"https://api-web.nhle.com/v1/schedule/{ieri}", timeout=10)
-        if r.status_code != 200:
-            return squadre_ieri
-        for day in r.json().get("gameWeek", []):
-            if day.get("date") != ieri:
-                continue
-            for g in day.get("games", []):
-                for side in ("homeTeam", "awayTeam"):
-                    t = g.get(side) or {}
-                    place = (t.get("placeName") or {}).get("default", "")
-                    common = (t.get("commonName") or {}).get("default", "")
-                    abbrev = t.get("abbrev", "")
-                    for label in (common, f"{place} {common}".strip(), abbrev):
-                        if label:
-                            squadre_ieri.add(label.lower())
-        return squadre_ieri
-    except Exception:
-        return squadre_ieri
-
-
-def is_team_b2b_nhl(nome_team, b2b_set):
-    if not b2b_set:
-        return False
-    t = nome_team.lower()
-    if t in b2b_set:
-        return True
-    for s in b2b_set:
-        if len(s) >= 4 and (s in t or t in s):
-            return True
-    return False
-
-
 def calcola_fair_probs_pinnacle(bookmakers):
-    """Restituisce dizionario {esito: (prob_reale, tipo_mercato)} per h2h e totals."""
+    """Restituisce dizionario {esito: (prob_reale, tipo_mercato)} per h2h, totals e spreads."""
     fair = {}
     for bm in bookmakers:
         if bm.get("key") != SHARP_BOOKMAKER:
@@ -247,7 +208,7 @@ def calcola_fair_probs_pinnacle(bookmakers):
                 if len(outcomes) in (2, 3):
                     inv_sum = sum(1.0 / o["price"] for o in outcomes)
                     if inv_sum > 0:
-                        tipo = "1X2" if len(outcomes) == 3 else "ML (OT incl.)"
+                        tipo = "1X2" if len(outcomes) == 3 else "ML"
                         for o in outcomes:
                             fair[o["name"]] = ((1.0 / o["price"]) / inv_sum, tipo)
             elif mkey == "totals":
@@ -264,12 +225,27 @@ def calcola_fair_probs_pinnacle(bookmakers):
                             for o in outs:
                                 label = f"{o['name']} {pt:g}"
                                 fair[label] = ((1.0 / o["price"]) / inv_sum, "U/O")
+            elif mkey == "spreads":
+                by_abs = {}
+                for o in m.get("outcomes", []):
+                    pt = o.get("point")
+                    price = o.get("price", 0)
+                    if pt is not None and price > 0:
+                        by_abs.setdefault(round(abs(float(pt)), 2), []).append(o)
+                for _, outs in by_abs.items():
+                    if len(outs) == 2:
+                        inv_sum = sum(1.0 / o["price"] for o in outs)
+                        if inv_sum > 0:
+                            for o in outs:
+                                pt = float(o["point"])
+                                label = f"{o['name']} {pt:+g}"
+                                fair[label] = ((1.0 / o["price"]) / inv_sum, "AH")
         break
     return fair if fair else None
 
 
 def estrai_migliori_soft(bookmakers, fair_probs):
-    """Estrae la migliore quota disponibile tra i bookmaker in whitelist per h2h e totals."""
+    """Estrae la migliore quota disponibile tra i bookmaker in whitelist per h2h, totals e spreads."""
     best = {}
     for bm in bookmakers:
         if bm.get("key") == SHARP_BOOKMAKER:
@@ -291,6 +267,15 @@ def estrai_migliori_soft(bookmakers, fair_probs):
                     if pt is None or p <= 0:
                         continue
                     label = f"{o['name']} {float(pt):g}"
+                    if label in fair_probs and (label not in best or p > best[label][0]):
+                        best[label] = (p, bm_name)
+            elif mkey == "spreads":
+                for o in m.get("outcomes", []):
+                    pt = o.get("point")
+                    p = o.get("price", 0)
+                    if pt is None or p <= 0:
+                        continue
+                    label = f"{o['name']} {float(pt):+g}"
                     if label in fair_probs and (label not in best or p > best[label][0]):
                         best[label] = (p, bm_name)
     return best
@@ -357,8 +342,9 @@ def aggiorna_risultati(storico):
             quota = float(r["quota"])
             stake = float(r["stake_pct"])
             esito = r["esito"]
+            tipo = r.get("tipo", "")
 
-            if r.get("tipo") == "U/O" or esito.startswith("Over ") or esito.startswith("Under "):
+            if tipo == "U/O" or esito.startswith("Over ") or esito.startswith("Under "):
                 try:
                     direzione, linea_str = esito.split(" ", 1)
                     linea = float(linea_str)
@@ -371,6 +357,34 @@ def aggiorna_risultati(storico):
                 elif (direzione == "Over" and totale > linea) or (direzione == "Under" and totale < linea):
                     r["stato"] = "WIN"
                     r["profitto_pct"] = f"{stake * (quota - 1.0):.4f}"
+                else:
+                    r["stato"] = "LOSS"
+                    r["profitto_pct"] = f"{-stake:.4f}"
+            elif tipo == "AH":
+                try:
+                    team_name, linea_str = esito.rsplit(" ", 1)
+                    linea = float(linea_str)
+                except ValueError:
+                    continue
+                if team_name == home:
+                    diff = round((sh + linea) - sa, 2)
+                elif team_name == away:
+                    diff = round((sa + linea) - sh, 2)
+                else:
+                    continue
+
+                if diff >= 0.5:
+                    r["stato"] = "WIN"
+                    r["profitto_pct"] = f"{stake * (quota - 1.0):.4f}"
+                elif diff == 0.25:
+                    r["stato"] = "HALF_WIN"
+                    r["profitto_pct"] = f"{0.5 * stake * (quota - 1.0):.4f}"
+                elif diff == 0.0:
+                    r["stato"] = "VOID"
+                    r["profitto_pct"] = "0.0000"
+                elif diff == -0.25:
+                    r["stato"] = "HALF_LOSS"
+                    r["profitto_pct"] = f"{-0.5 * stake:.4f}"
                 else:
                     r["stato"] = "LOSS"
                     r["profitto_pct"] = f"{-stake:.4f}"
@@ -400,10 +414,10 @@ def aggiorna_risultati(storico):
 
 
 def calcola_statistiche(storico):
-    chiuse = [r for r in storico if r.get("stato") in ("WIN", "LOSS")]
+    chiuse = [r for r in storico if r.get("stato") in ("WIN", "LOSS", "HALF_WIN", "HALF_LOSS")]
     if not chiuse:
         return None
-    vinte = sum(1 for r in chiuse if r["stato"] == "WIN")
+    vinte = sum(1 for r in chiuse if r["stato"] in ("WIN", "HALF_WIN"))
     perse = len(chiuse) - vinte
     stake_tot = sum(float(r["stake_pct"]) for r in chiuse)
     profitto_tot = sum(float(r["profitto_pct"]) for r in chiuse)
@@ -425,7 +439,7 @@ def calcola_statistiche(storico):
 def segmenta_statistiche(storico, campo):
     gruppi = {}
     for r in storico:
-        if r.get("stato") not in ("WIN", "LOSS"):
+        if r.get("stato") not in ("WIN", "LOSS", "HALF_WIN", "HALF_LOSS"):
             continue
         k = r.get(campo) or "ALTRO"
         d = gruppi.setdefault(k, {"n": 0, "stake": 0.0, "prof": 0.0, "clv": []})
@@ -442,7 +456,6 @@ def segmenta_statistiche(storico, campo):
 
 storico = carica_storico()
 chiavi_esistenti = {(r["event_id"], r["esito"]): r for r in storico}
-b2b_nhl = carica_squadre_b2b_nhl()
 
 crediti_rimasti = "?"
 nuove_salvate = 0
@@ -460,7 +473,7 @@ for camp in CAMPIONATI:
         params={
             "apiKey": ODDS_KEY,
             "regions": "eu",
-            "markets": "h2h,totals",
+            "markets": "h2h,totals,spreads",
             "oddsFormat": "decimal",
         },
         timeout=15,
@@ -521,15 +534,6 @@ for camp in CAMPIONATI:
                         lam_c, lam_t, p_o25 = pois
                         extra_lines.append(f"Poisson: {lam_c:.1f} - {lam_t:.1f} | O2.5: {p_o25:.0f}%")
 
-                if camp["odds_key"] == "icehockey_nhl":
-                    b2b_flags = []
-                    if is_team_b2b_nhl(casa, b2b_nhl):
-                        b2b_flags.append(casa)
-                    if is_team_b2b_nhl(trasferta, b2b_nhl):
-                        b2b_flags.append(trasferta)
-                    if b2b_flags:
-                        extra_lines.append(f"B2B (giocato ieri): {', '.join(b2b_flags)}")
-
                 giocate_ev.append({
                     "campionato": camp["nome"].upper(),
                     "league_id": camp["api_football_id"],
@@ -576,7 +580,7 @@ for camp in CAMPIONATI:
 
 salva_storico(storico)
 
-# Controlla infortuni solo sulle prime 5 giocate di calcio (risparmia chiamate API)
+# Controlla infortuni solo sulle prime 5 giocate approvate (risparmia chiamate API)
 giocate_ev.sort(key=lambda x: x["ev"], reverse=True)
 check_inf = 0
 for g in giocate_ev[:10]:
