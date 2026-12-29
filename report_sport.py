@@ -1,7 +1,8 @@
 import csv
+import math
 import os
 import requests
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 def get_secret(name):
@@ -23,7 +24,7 @@ FUSO_IT = ZoneInfo("Europe/Rome")
 ORA_UTC = datetime.now(timezone.utc)
 CSV_FILE = "storico_giocate.csv"
 
-# --- PARAMETRI MOTORE +EV (PASSO 1 + PASSO 2) ---
+# --- PARAMETRI MOTORE +EV (PASSO 1 + 2 + 3) ---
 MIN_QUOTA = 1.55
 MIN_EV = 0.02
 MAX_EV = 0.15
@@ -78,8 +79,9 @@ def salva_storico(righe):
 
 
 def carica_classifica_calcio(league_id):
+    """Restituisce classifica e statistiche casa/trasferta per calcolo Poisson."""
     if not league_id:
-        return {}
+        return {}, 1.35
     oggi = datetime.now(FUSO_IT)
     stagione = oggi.year if oggi.month >= 7 else oggi.year - 1
     try:
@@ -91,17 +93,39 @@ def carica_classifica_calcio(league_id):
         )
         payload = r.json()
         if r.status_code != 200 or payload.get("errors"):
-            return {}
+            return {}, 1.35
         data = payload.get("response", [])
         if not data:
-            return {}
+            return {}, 1.35
         tabella = data[0]["league"]["standings"][0]
-        return {
-            row["team"]["name"].lower(): (row["rank"], row["points"], row.get("form") or "-")
-            for row in tabella
-        }
+        mappa = {}
+        tot_gol = 0
+        tot_gare = 0
+        for row in tabella:
+            home = row.get("home") or {}
+            away = row.get("away") or {}
+            h_g = max(home.get("played") or 0, 1)
+            a_g = max(away.get("played") or 0, 1)
+            h_gf = (home.get("goals") or {}).get("for") or 0
+            h_ga = (home.get("goals") or {}).get("against") or 0
+            a_gf = (away.get("goals") or {}).get("for") or 0
+            a_ga = (away.get("goals") or {}).get("against") or 0
+            tot_gol += h_gf + a_gf
+            tot_gare += (home.get("played") or 0) + (away.get("played") or 0)
+            mappa[row["team"]["name"].lower()] = {
+                "id": row["team"]["id"],
+                "rank": row["rank"],
+                "pts": row["points"],
+                "form": row.get("form") or "-",
+                "home_gf_pg": h_gf / h_g,
+                "home_ga_pg": h_ga / h_g,
+                "away_gf_pg": a_gf / a_g,
+                "away_ga_pg": a_ga / a_g,
+            }
+        media_lega = (tot_gol / tot_gare) if tot_gare > 0 else 1.35
+        return mappa, media_lega
     except Exception:
-        return {}
+        return {}, 1.35
 
 
 def trova_stats(nome_team, mappa):
@@ -112,6 +136,99 @@ def trova_stats(nome_team, mappa):
         if k in t or t in k:
             return v
     return None
+
+
+def stima_poisson(st_c, st_t, media_lega):
+    """Calcola gol attesi (home, away) e probabilità Over 2.5 con distribuzione di Poisson."""
+    if not st_c or not st_t or media_lega <= 0:
+        return None
+    att_c = st_c["home_gf_pg"] / media_lega
+    dif_t = st_t["away_ga_pg"] / media_lega
+    att_t = st_t["away_gf_pg"] / media_lega
+    dif_c = st_c["home_ga_pg"] / media_lega
+
+    lam_c = max(0.2, min(4.0, att_c * dif_t * media_lega))
+    lam_t = max(0.2, min(4.0, att_t * dif_c * media_lega))
+
+    def p_poiss(k, lam):
+        return (lam ** k) * math.exp(-lam) / math.factorial(k)
+
+    p_under_25 = 0.0
+    for gh in range(3):
+        for ga in range(3 - gh):
+            p_under_25 += p_poiss(gh, lam_c) * p_poiss(ga, lam_t)
+    p_over_25 = max(0.0, min(100.0, (1.0 - p_under_25) * 100.0))
+    return lam_c, lam_t, p_over_25
+
+
+def conta_infortuni_calcio(league_id, team_id):
+    """Conta le assenze recenti per una squadra (chiamato solo per gare approvate +EV)."""
+    if not league_id or not team_id:
+        return None
+    oggi = datetime.now(FUSO_IT)
+    stagione = oggi.year if oggi.month >= 7 else oggi.year - 1
+    try:
+        r = requests.get(
+            "https://v3.football.api-sports.io/injuries",
+            headers={"x-apisports-key": APISPORTS_KEY},
+            params={"league": league_id, "season": stagione, "team": team_id},
+            timeout=10,
+        )
+        payload = r.json()
+        if r.status_code != 200 or payload.get("errors"):
+            return None
+        resp = payload.get("response", [])
+        if not resp:
+            return 0
+        # Considera gli infortuni degli ultimi 10 giorni
+        soglia = (oggi - timedelta(days=10)).strftime("%Y-%m-%d")
+        giocatori = set()
+        for item in resp:
+            data_fix = (item.get("fixture") or {}).get("date", "")[:10]
+            if data_fix >= soglia:
+                nome = (item.get("player") or {}).get("name")
+                if nome:
+                    giocatori.add(nome)
+        return len(giocatori)
+    except Exception:
+        return None
+
+
+def carica_squadre_b2b_nhl():
+    """Restituisce l'insieme delle squadre NHL che hanno giocato ieri (API pubblica NHL)."""
+    ieri = (datetime.now(FUSO_IT) - timedelta(days=1)).strftime("%Y-%m-%d")
+    squadre_ieri = set()
+    try:
+        r = requests.get(f"https://api-web.nhle.com/v1/schedule/{ieri}", timeout=10)
+        if r.status_code != 200:
+            return squadre_ieri
+        for day in r.json().get("gameWeek", []):
+            if day.get("date") != ieri:
+                continue
+            for g in day.get("games", []):
+                for side in ("homeTeam", "awayTeam"):
+                    t = g.get(side) or {}
+                    place = (t.get("placeName") or {}).get("default", "")
+                    common = (t.get("commonName") or {}).get("default", "")
+                    abbrev = t.get("abbrev", "")
+                    for label in (common, f"{place} {common}".strip(), abbrev):
+                        if label:
+                            squadre_ieri.add(label.lower())
+        return squadre_ieri
+    except Exception:
+        return squadre_ieri
+
+
+def is_team_b2b_nhl(nome_team, b2b_set):
+    if not b2b_set:
+        return False
+    t = nome_team.lower()
+    if t in b2b_set:
+        return True
+    for s in b2b_set:
+        if len(s) >= 4 and (s in t or t in s):
+            return True
+    return False
 
 
 def calcola_fair_probs_pinnacle(bookmakers):
@@ -162,7 +279,6 @@ def calcola_quarter_kelly(prob, quota):
 
 
 def aggiorna_risultati(storico):
-    """Controlla i risultati delle giocate PENDING già iniziate usando /scores."""
     keys_da_controllare = set()
     for r in storico:
         if r.get("stato") != "PENDING":
@@ -260,6 +376,7 @@ def calcola_statistiche(storico):
 
 storico = carica_storico()
 chiavi_esistenti = {(r["event_id"], r["esito"]): r for r in storico}
+b2b_nhl = carica_squadre_b2b_nhl()
 
 crediti_rimasti = "?"
 nuove_salvate = 0
@@ -267,12 +384,10 @@ giocate_ev = []
 partite_analizzate = 0
 partite_con_pinnacle = 0
 
-# 1. Aggiorna esito delle vecchie giocate chiuse
 chiuse_ora, cred_scores = aggiorna_risultati(storico)
 if cred_scores != "?":
     crediti_rimasti = cred_scores
 
-# 2. Scarica quote attuali, aggiorna CLV e cerca nuove +EV
 for camp in CAMPIONATI:
     r = requests.get(
         f"https://api.the-odds-api.com/v4/sports/{camp['odds_key']}/odds",
@@ -290,7 +405,7 @@ for camp in CAMPIONATI:
         print(f"[Odds API] {camp['nome']} -> status {r.status_code}")
         continue
 
-    classifica = carica_classifica_calcio(camp["api_football_id"])
+    classifica, media_lega = carica_classifica_calcio(camp["api_football_id"])
 
     for p in r.json():
         start_dt = datetime.fromisoformat(p["commence_time"].replace("Z", "+00:00"))
@@ -307,7 +422,6 @@ for camp in CAMPIONATI:
         casa, trasferta = p["home_team"], p["away_team"]
         orario_it = start_dt.astimezone(FUSO_IT).strftime("%d/%m %H:%M")
 
-        # Aggiorna closing_fair per eventuali giocate già in archivio (PENDING)
         for esito, prob_reale in fair_probs.items():
             key = (event_id, esito)
             if key in chiavi_esistenti and chiavi_esistenti[key].get("stato") == "PENDING":
@@ -332,10 +446,31 @@ for camp in CAMPIONATI:
                 stake = calcola_quarter_kelly(prob_reale, quota_soft)
                 st_c = trova_stats(casa, classifica)
                 st_t = trova_stats(trasferta, classifica)
-                forma_txt = f"Classifica: {st_c[0]}° vs {st_t[0]}°" if (st_c and st_t) else ""
+
+                extra_lines = []
+                if st_c and st_t:
+                    extra_lines.append(
+                        f"Classifica: {st_c['rank']}° ({st_c['form']}) vs {st_t['rank']}° ({st_t['form']})"
+                    )
+                    pois = stima_poisson(st_c, st_t, media_lega)
+                    if pois:
+                        lam_c, lam_t, p_o25 = pois
+                        extra_lines.append(f"Poisson: {lam_c:.1f} - {lam_t:.1f} | O2.5: {p_o25:.0f}%")
+
+                if camp["odds_key"] == "icehockey_nhl":
+                    b2b_flags = []
+                    if is_team_b2b_nhl(casa, b2b_nhl):
+                        b2b_flags.append(casa)
+                    if is_team_b2b_nhl(trasferta, b2b_nhl):
+                        b2b_flags.append(trasferta)
+                    if b2b_flags:
+                        extra_lines.append(f"B2B (giocato ieri): {', '.join(b2b_flags)}")
 
                 giocate_ev.append({
                     "campionato": camp["nome"].upper(),
+                    "league_id": camp["api_football_id"],
+                    "home_id": st_c["id"] if st_c else None,
+                    "away_id": st_t["id"] if st_t else None,
                     "partita": f"{casa} - {trasferta}",
                     "orario": orario_it,
                     "tipo": tipo_mercato,
@@ -345,7 +480,7 @@ for camp in CAMPIONATI:
                     "fair": quota_fair,
                     "ev": ev * 100.0,
                     "stake": stake,
-                    "forma": forma_txt,
+                    "extra": extra_lines,
                 })
 
                 key = (event_id, esito)
@@ -377,8 +512,17 @@ for camp in CAMPIONATI:
 
 salva_storico(storico)
 
-# 3. Costruisci messaggio Telegram
+# Controlla infortuni solo sulle prime 5 giocate di calcio (risparmia chiamate API)
 giocate_ev.sort(key=lambda x: x["ev"], reverse=True)
+check_inf = 0
+for g in giocate_ev[:10]:
+    if g["league_id"] and check_inf < 5:
+        inf_c = conta_infortuni_calcio(g["league_id"], g["home_id"])
+        inf_t = conta_infortuni_calcio(g["league_id"], g["away_id"])
+        if inf_c is not None and inf_t is not None and (inf_c > 0 or inf_t > 0):
+            g["extra"].append(f"Assenze recenti (10gg): Casa {inf_c} | Trasf {inf_t}")
+        check_inf += 1
+
 oggi_str = datetime.now(FUSO_IT).strftime("%d/%m/%Y")
 righe = [f"REPORT +EV {oggi_str}"]
 righe.append(f"Gare analizzate: {partite_analizzate} (con Pinnacle: {partite_con_pinnacle})")
@@ -394,8 +538,8 @@ else:
         righe.append(f"[{g['campionato']}] {g['partita']} ({g['orario']})")
         righe.append(f"{g['tipo']} | {g['esito']} @ {g['quota']:.2f} ({g['bm']})")
         righe.append(f"Fair: {g['fair']:.2f} | EV: +{g['ev']:.1f}% | Stake: {g['stake']:.2f}%")
-        if g["forma"]:
-            righe.append(g["forma"])
+        for line in g["extra"]:
+            righe.append(line)
 
 stats = calcola_statistiche(storico)
 pending_tot = sum(1 for r in storico if r.get("stato") == "PENDING")
