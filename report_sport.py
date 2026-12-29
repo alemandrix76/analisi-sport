@@ -21,11 +21,12 @@ TG_CHAT_ID = get_secret("TELEGRAM_CHAT_ID")
 FUSO_IT = ZoneInfo("Europe/Rome")
 ORA_UTC = datetime.now(timezone.utc)
 
-# --- PARAMETRI MOTORE +EV (PASSO 1) ---
+# --- PARAMETRI MOTORE +EV (PASSO 1 - CORRETTO) ---
 MIN_QUOTA = 1.55          # Filtro anti-trappola (niente favorite basse)
 MIN_EV = 0.02             # Valore atteso minimo (+2.0%)
+MAX_EV = 0.15             # Tetto anti-errore (+15.0% max per evitare anomalie)
 KELLY_FRACTION = 0.25     # Quarter-Kelly per gestione cassa prudente
-MAX_STAKE_PCT = 5.0       # Tetto massimo di sicurezza per singola giocata (% bankroll)
+MAX_STAKE_PCT = 5.0       # Tetto massimo per singola giocata (% bankroll)
 SHARP_BOOKMAKER = "pinnacle"
 
 CAMPIONATI = [
@@ -80,22 +81,21 @@ def calcola_fair_probs_pinnacle(bookmakers):
         if bm.get("key") == SHARP_BOOKMAKER:
             for m in bm.get("markets", []):
                 if m.get("key") == "h2h":
-                    outcomes = m.get("outcomes", [])
-                    if not outcomes:
+                    outcomes = [o for o in m.get("outcomes", []) if o.get("price", 0) > 0]
+                    if len(outcomes) not in (2, 3):
                         return None
-                    inv_sum = sum(1.0 / o["price"] for o in outcomes if o["price"] > 0)
+                    inv_sum = sum(1.0 / o["price"] for o in outcomes)
                     if inv_sum <= 0:
                         return None
                     return {
                         o["name"]: (1.0 / o["price"]) / inv_sum
                         for o in outcomes
-                        if o["price"] > 0
                     }
     return None
 
 
-def estrai_migliori_soft(bookmakers):
-    """Trova la miglior quota h2h escludendo Pinnacle."""
+def estrai_migliori_soft(bookmakers, num_esiti):
+    """Trova la miglior quota h2h escludendo Pinnacle e solo con lo stesso numero di esiti (2-way vs 2-way, 3-way vs 3-way)."""
     best = {}
     for bm in bookmakers:
         if bm.get("key") == SHARP_BOOKMAKER:
@@ -103,7 +103,10 @@ def estrai_migliori_soft(bookmakers):
         bm_name = bm["title"]
         for m in bm.get("markets", []):
             if m.get("key") == "h2h":
-                for o in m.get("outcomes", []):
+                outcomes = m.get("outcomes", [])
+                if len(outcomes) != num_esiti:
+                    continue
+                for o in outcomes:
                     n, p = o["name"], o["price"]
                     if n not in best or p > best[n][0]:
                         best[n] = (p, bm_name)
@@ -157,7 +160,9 @@ for camp in CAMPIONATI:
             continue
 
         partite_con_pinnacle += 1
-        best_soft = estrai_migliori_soft(p["bookmakers"])
+        num_esiti = len(fair_probs)
+        tipo_mercato = "1X2" if num_esiti == 3 else "ML (OT incl.)"
+        best_soft = estrai_migliori_soft(p["bookmakers"], num_esiti)
         casa, trasferta = p["home_team"], p["away_team"]
         orario_it = start_dt.astimezone(FUSO_IT).strftime("%d/%m %H:%M")
 
@@ -171,7 +176,7 @@ for camp in CAMPIONATI:
             quota_fair = 1.0 / prob_reale
             ev = (prob_reale * quota_soft) - 1.0
 
-            if ev >= MIN_EV:
+            if MIN_EV <= ev <= MAX_EV:
                 stake = calcola_quarter_kelly(prob_reale, quota_soft)
                 st_c = trova_stats(casa, classifica)
                 st_t = trova_stats(trasferta, classifica)
@@ -183,6 +188,7 @@ for camp in CAMPIONATI:
                     "campionato": camp["nome"].upper(),
                     "partita": f"{casa} - {trasferta}",
                     "orario": orario_it,
+                    "tipo": tipo_mercato,
                     "esito": esito,
                     "quota": quota_soft,
                     "bm": bm_name,
@@ -199,7 +205,7 @@ giocate_ev.sort(key=lambda x: x["ev"], reverse=True)
 oggi_str = datetime.now(FUSO_IT).strftime("%d/%m/%Y")
 righe = [f"REPORT +EV {oggi_str}"]
 righe.append(f"Gare analizzate: {partite_analizzate} (con Pinnacle: {partite_con_pinnacle})")
-righe.append(f"Filtro: quota >= {MIN_QUOTA:.2f} | EV >= +{MIN_EV*100:.0f}%")
+righe.append(f"Filtro: quota >= {MIN_QUOTA:.2f} | EV: +{MIN_EV*100:.0f}% / +{MAX_EV*100:.0f}%")
 righe.append("")
 
 if not giocate_ev:
@@ -207,10 +213,10 @@ if not giocate_ev:
     righe.append("Meglio stare fermi che giocare favorite scontate.")
 else:
     righe.append(f"GIOCATE APPROVATE ({len(giocate_ev)}):")
-    for g in giocate_ev[:10]:  # Massimo 10 per tenere il messaggio pulito
+    for g in giocate_ev[:10]:
         righe.append("")
         righe.append(f"[{g['campionato']}] {g['partita']} ({g['orario']})")
-        righe.append(f"Esito: {g['esito']} @ {g['quota']:.2f} ({g['bm']})")
+        righe.append(f"{g['tipo']} | {g['esito']} @ {g['quota']:.2f} ({g['bm']})")
         righe.append(f"Fair: {g['fair']:.2f} | EV: +{g['ev']:.1f}% | Stake: {g['stake']:.2f}%")
         if g["forma"]:
             righe.append(g["forma"])
