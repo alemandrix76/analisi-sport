@@ -93,11 +93,12 @@ def carica_classifica_calcio(league_id):
         )
         payload = r.json()
         if r.status_code != 200 or payload.get("errors"):
+            print(f"[API-Football] league={league_id} status={r.status_code} errors={payload.get('errors')}")
             return {}, 1.35
         data = payload.get("response", [])
         if not data:
             return {}, 1.35
-        tabella = data[0]["league"]["standings"][0]
+        tabella = data[0]["league"]["standings"][0] 
         mappa = {}
         tot_gol = 0
         tot_gare = 0
