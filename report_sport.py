@@ -542,6 +542,27 @@ else:
         for line in g["extra"]:
             righe.append(line)
 
+alerts = []
+for r in storico:
+    if r.get("stato") != "PENDING":
+        continue
+    try:
+        fi = float(r.get("fair_iniziale") or 0)
+        cf = float(r.get("closing_fair") or 0)
+    except (TypeError, ValueError):
+        continue
+    if fi > 1.0 and cf > 1.0:
+        drop_pct = ((fi - cf) / fi) * 100.0
+        if drop_pct >= 5.0:
+            alerts.append((drop_pct, f"[{r.get('campionato')}] {r.get('partita')} | {r.get('esito')}: {fi:.2f} -> {cf:.2f} (-{drop_pct:.1f}%)"))
+
+if alerts:
+    alerts.sort(key=lambda x: x[0], reverse=True)
+    righe.append("")
+    righe.append("ALERT DROPPING ODDS (>=5%):")
+    for _, txt in alerts[:10]:
+        righe.append(txt)
+
 stats = calcola_statistiche(storico)
 pending_tot = sum(1 for r in storico if r.get("stato") == "PENDING")
 righe.append("")
