@@ -39,6 +39,9 @@ CAMPIONATI = [
     {"nome": "Serie A", "odds_key": "soccer_italy_serie_a", "api_football_id": 135},
     {"nome": "Premier League", "odds_key": "soccer_epl", "api_football_id": 39},
     {"nome": "Bundesliga", "odds_key": "soccer_germany_bundesliga", "api_football_id": 78},
+    {"nome": "La Liga", "odds_key": "soccer_spain_la_liga", "api_football_id": 140},
+    {"nome": "Ligue 1", "odds_key": "soccer_france_ligue_one", "api_football_id": 61},
+    {"nome": "Champions League", "odds_key": "soccer_uefa_champs_league", "api_football_id": 2},
 ]
 
 CSV_FIELDS = [
