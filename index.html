@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Analisi Sport — Dashboard +EV</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #131c31;
+      --card-hover: #1a2640;
+      --border: #24324d;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 20px;
+    }
+
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 24px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    header h1 {
+      font-size: 1.6rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    header h1 span {
+      color: var(--accent);
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .btn-refresh {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 0.85rem;
+      transition: background 0.2s;
+    }
+
+    .btn-refresh:hover { background: var(--card-hover); }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+
+    .kpi-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+
+    .kpi-label {
+      color: var(--muted);
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-bottom: 6px;
+    }
+
+    .kpi-value {
+      font-size: 1.6rem;
+      font-weight: 700;
+    }
+
+    .kpi-sub {
+      color: var(--muted);
+      font-size: 0.78rem;
+      margin-top: 4px;
+    }
+
+    .charts-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+    }
+
+    .panel h2 {
+      font-size: 1rem;
+      margin-bottom: 14px;
+      color: var(--text);
+    }
+
+    .filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .filters input, .filters select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 0.88rem;
+      outline: none;
+    }
+
+    .filters input { flex: 1; min-width: 180px; }
+
+    .table-wrap {
+      overflow-x: auto;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+      white-space: nowrap;
+    }
+
+    th, td {
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      background: #0f172a;
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    tr:hover td { background: rgba(56, 189, 248, 0.05); }
+
+    .badge {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 600;
+    }
+
+    .badge-pending { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
+    .badge-win { background: rgba(34, 197, 94, 0.18); color: var(--green); }
+    .badge-loss { background: rgba(239, 68, 68, 0.18); color: var(--red); }
+    .badge-other { background: rgba(148, 163, 184, 0.18); color: var(--muted); }
+
+    .pos { color: var(--green); font-weight: 600; }
+    .neg { color: var(--red); font-weight: 600; }
+    .accent { color: var(--accent); font-weight: 600; }
+
+    .status-bar {
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.8rem;
+      margin-top: 18px;
+    }
+
+    .error-box {
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid var(--red);
+      color: #fecaca;
+      padding: 14px;
+      border-radius: 10px;
+      margin-bottom: 18px;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Analisi Sport <span>+EV Dashboard</span></h1>
+        <p class="subtitle">Monitoraggio personale collegato a <code>storico_giocate.csv</code></p>
+      </div>
+      <button class="btn-refresh" onclick="caricaDati()">↻ Aggiorna dati</button>
+    </header>
+
+    <div id="errorBox" class="error-box"></div>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Giocate Totali</div>
+        <div class="kpi-value" id="kpiTotali">—</div>
+        <div class="kpi-sub" id="kpiStati">Aperte: — | Chiuse: —</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">EV Medio</div>
+        <div class="kpi-value accent" id="kpiEv">—</div>
+        <div class="kpi-sub">Valore atteso stimato</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">CLV Medio</div>
+        <div class="kpi-value" id="kpiClv">—</div>
+        <div class="kpi-sub">Vs. Closing Fair</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Profitto Totale</div>
+        <div class="kpi-value" id="kpiProfitto">—</div>
+        <div class="kpi-sub">Solo giocate chiuse</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Quota Media</div>
+        <div class="kpi-value" id="kpiQuota">—</div>
+        <div class="kpi-sub">Media delle segnalazioni</div>
+      </div>
+    </section>
+
+    <section class="charts-grid">
+      <div class="panel">
+        <h2>Giocate per Campionato</h2>
+        <canvas id="chartCampionati" height="220"></canvas>
+      </div>
+      <div class="panel">
+        <h2>Giocate per Bookmaker</h2>
+        <canvas id="chartBook" height="220"></canvas>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Elenco Segnalazioni</h2>
+      <div class="filters">
+        <input type="text" id="filterSearch" placeholder="Cerca partita o squadra..." oninput="renderTabella()" />
+        <select id="filterCampionato" onchange="renderTabella()">
+          <option value="">Tutti i campionati</option>
+        </select>
+        <select id="filterBook" onchange="renderTabella()">
+          <option value="">Tutti i bookmaker</option>
+        </select>
+        <select id="filterStato" onchange="renderTabella()">
+          <option value="">Tutti gli stati</option>
+        </select>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Data Segnale</th>
+              <th>Campionato</th>
+              <th>Partita</th>
+              <th>Mercato / Esito</th>
+              <th>Book</th>
+              <th>Quota</th>
+              <th>Fair Iniz.</th>
+              <th>Closing</th>
+              <th>EV %</th>
+              <th>Stake %</th>
+              <th>CLV %</th>
+              <th>Stato</th>
+              <th>Profitto %</th>
+            </tr>
+          </thead>
+          <tbody id="tableBody">
+            <tr><td colspan="13" style="text-align:center;color:#94a3b8;padding:24px;">Caricamento dati...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <p class="status-bar" id="lastUpdate"></p>
+  </div>
+
+  <script>
+    let tutteLeRighe = [];
+    let chartCamp = null;
+    let chartBm = null;
+
+    function parseCSV(text) {
+      const lines = text.trim().split(/\r?\n/);
+      if (lines.length < 2) return [];
+      const headers = lines[0].split(',').map(h => h.trim());
+      return lines.slice(1).filter(l => l.trim() !== '').map(line => {
+        const values = line.split(',');
+        const obj = {};
+        headers.forEach((h, i) => {
+          obj[h] = (values[i] ?? '').trim();
+        });
+        return obj;
+      });
+    }
+
+    function num(v) {
+      const n = parseFloat(v);
+      return isNaN(n) ? null : n;
+    }
+
+    function fmtNum(v, dec = 2, suffix = '') {
+      const n = num(v);
+      return n === null ? '—' : n.toFixed(dec) + suffix;
+    }
+
+    function formatDate(iso) {
+      if (!iso) return '—';
+      return iso.replace('T', ' ').slice(0, 16);
+    }
+
+    async function caricaDati() {
+      const errorBox = document.getElementById('errorBox');
+      errorBox.style.display = 'none';
+      try {
+        const res = await fetch('./storico_giocate.csv?t=' + Date.now());
+        if (!res.ok) throw new Error('Impossibile leggere storico_giocate.csv (HTTP ' + res.status + ')');
+        const text = await res.text();
+        tutteLeRighe = parseCSV(text).reverse(); // più recenti in alto
+
+        popolaFiltri();
+        calcolaKPI();
+        renderGrafici();
+        renderTabella();
+
+        document.getElementById('lastUpdate').textContent =
+          'Ultimo aggiornamento pagina: ' + new Date().toLocaleString('it-IT');
+      } catch (err) {
+        errorBox.textContent = 'Errore nel caricamento dati: ' + err.message;
+        errorBox.style.display = 'block';
+      }
+    }
+
+    function popolaFiltri() {
+      const riempi = (id, key, labelAll) => {
+        const sel = document.getElementById(id);
+        const current = sel.value;
+        const vals = [...new Set(tutteLeRighe.map(r => r[key]).filter(Boolean))].sort();
+        sel.innerHTML = `<option value="">${labelAll}</option>` +
+          vals.map(v => `<option value="${v}">${v}</option>`).join('');
+        if (vals.includes(current)) sel.value = current;
+      };
+      riempi('filterCampionato', 'campionato', 'Tutti i campionati');
+      riempi('filterBook', 'bm', 'Tutti i bookmaker');
+      riempi('filterStato', 'stato', 'Tutti gli stati');
+    }
+
+    function calcolaKPI() {
+      const totali = tutteLeRighe.length;
+      const pending = tutteLeRighe.filter(r => r.stato.toUpperCase() === 'PENDING').length;
+      const chiuse = totali - pending;
+
+      const evs = tutteLeRighe.map(r => num(r.ev_pct)).filter(v => v !== null);
+      const clvs = tutteLeRighe.map(r => num(r.clv_pct)).filter(v => v !== null);
+      const quote = tutteLeRighe.map(r => num(r.quota)).filter(v => v !== null);
+      const profs = tutteLeRighe.map(r => num(r.profitto_pct)).filter(v => v !== null);
+
+      const media = arr => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
+      const evAvg = media(evs);
+      const clvAvg = media(clvs);
+      const quotaAvg = media(quote);
+      const profTot = profs.length ? profs.reduce((a, b) => a + b, 0) : null;
+
+      document.getElementById('kpiTotali').textContent = totali;
+      document.getElementById('kpiStati').textContent = `Aperte: ${pending} | Chiuse: ${chiuse}`;
+      document.getElementById('kpiEv').textContent = evAvg === null ? '—' : '+' + evAvg.toFixed(2) + '%';
+
+      const clvEl = document.getElementById('kpiClv');
+      clvEl.textContent = clvAvg === null ? '—' : (clvAvg >= 0 ? '+' : '') + clvAvg.toFixed(2) + '%';
+      clvEl.className = 'kpi-value ' + (clvAvg !== null && clvAvg >= 0 ? 'pos' : 'neg');
+
+      const profEl = document.getElementById('kpiProfitto');
+      profEl.textContent = profTot === null ? 'In attesa' : (profTot >= 0 ? '+' : '') + profTot.toFixed(2) + '%';
+      profEl.className = 'kpi-value ' + (profTot === null ? '' : (profTot >= 0 ? 'pos' : 'neg'));
+
+      document.getElementById('kpiQuota').textContent = quotaAvg === null ? '—' : quotaAvg.toFixed(2);
+    }
+
+    function conta(key) {
+      const m = {};
+      tutteLeRighe.forEach(r => {
+        const k = r[key] || 'Altro';
+        m[k] = (m[k] || 0) + 1;
+      });
+      return m;
+    }
+
+    function renderGrafici() {
+      const campData = conta('campionato');
+      const bmData = conta('bm');
+      const colors = ['#38bdf8', '#22c55e', '#f59e0b', '#a78bfa', '#f43f5e', '#14b8a6', '#eab308'];
+
+      if (chartCamp) chartCamp.destroy();
+      chartCamp = new Chart(document.getElementById('chartCampionati'), {
+        type: 'bar',
+        data: {
+          labels: Object.keys(campData),
+          datasets: [{
+            label: 'Giocate',
+            data: Object.values(campData),
+            backgroundColor: '#38bdf8',
+            borderRadius: 6
+          }]
+        },
+        options: {
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { ticks: { color: '#94a3b8' }, grid: { display: false } },
+            y: { ticks: { color: '#94a3b8', precision: 0 }, grid: { color: '#24324d' } }
+          }
+        }
+      });
+
+      if (chartBm) chartBm.destroy();
+      chartBm = new Chart(document.getElementById('chartBook'), {
+        type: 'doughnut',
+        data: {
+          labels: Object.keys(bmData),
+          datasets: [{
+            data: Object.values(bmData),
+            backgroundColor: colors,
+            borderColor: '#131c31',
+            borderWidth: 2
+          }]
+        },
+        options: {
+          plugins: {
+            legend: { position: 'bottom', labels: { color: '#cbd5e1', boxWidth: 12 } }
+          }
+        }
+      });
+    }
+
+    function badgeStato(stato) {
+      const s = (stato || '').toUpperCase();
+      if (s === 'PENDING') return '<span class="badge badge-pending">PENDING</span>';
+      if (s === 'WIN' || s === 'WON' || s === 'VINTA') return '<span class="badge badge-win">' + s + '</span>';
+      if (s === 'LOSS' || s === 'LOST' || s === 'PERSA') return '<span class="badge badge-loss">' + s + '</span>';
+      return '<span class="badge badge-other">' + (s || '—') + '</span>';
+    }
+
+    function renderTabella() {
+      const q = document.getElementById('filterSearch').value.toLowerCase();
+      const fc = document.getElementById('filterCampionato').value;
+      const fb = document.getElementById('filterBook').value;
+      const fs = document.getElementById('filterStato').value;
+
+      const filtrate = tutteLeRighe.filter(r => {
+        if (q && !(r.partita || '').toLowerCase().includes(q) && !(r.esito || '').toLowerCase().includes(q)) return false;
+        if (fc && r.campionato !== fc) return false;
+        if (fb && r.bm !== fb) return false;
+        if (fs && r.stato !== fs) return false;
+        return true;
+      });
+
+      const tbody = document.getElementById('tableBody');
+      if (!filtrate.length) {
+        tbody.innerHTML = '<tr><td colspan="13" style="text-align:center;color:#94a3b8;padding:24px;">Nessuna giocata trovata con questi filtri.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = filtrate.map(r => {
+        const ev = num(r.ev_pct);
+        const clv = num(r.clv_pct);
+        const prof = num(r.profitto_pct);
+        return `
+          <tr>
+            <td>${formatDate(r.data_segnale)}</td>
+            <td>${r.campionato || '—'}</td>
+            <td><strong>${r.partita || '—'}</strong></td>
+            <td>${r.tipo || ''} · ${r.esito || '—'}</td>
+            <td>${r.bm || '—'}</td>
+            <td><strong>${fmtNum(r.quota, 2)}</strong></td>
+            <td>${fmtNum(r.fair_iniziale, 2)}</td>
+            <td>${fmtNum(r.closing_fair, 2)}</td>
+            <td class="${ev !== null && ev >= 0 ? 'pos' : 'neg'}">${ev === null ? '—' : '+' + ev.toFixed(2) + '%'}</td>
+            <td>${fmtNum(r.stake_pct, 2, '%')}</td>
+            <td class="${clv !== null && clv >= 0 ? 'pos' : 'neg'}">${clv === null ? '—' : (clv >= 0 ? '+' : '') + clv.toFixed(2) + '%'}</td>
+            <td>${badgeStato(r.stato)}</td>
+            <td class="${prof === null ? '' : (prof >= 0 ? 'pos' : 'neg')}">${prof === null ? '—' : (prof >= 0 ? '+' : '') + prof.toFixed(2) + '%'}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    caricaDati();
+  </script>
+</body>
+</html>
