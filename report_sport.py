@@ -84,7 +84,8 @@ def salva_storico(righe):
 
 
 def carica_classifica_calcio(league_id):
-    """Restituisce classifica e statistiche casa/trasferta per calcolo Poisson."""
+    """Restituisce classifica e statistiche casa/trasferta per calcolo Poisson."""    
+    return {}, 1.35
     if not league_id:
         return {}, 1.35
     oggi = datetime.now(FUSO_IT)
@@ -169,6 +170,7 @@ def stima_poisson(st_c, st_t, media_lega):
 
 def conta_infortuni_calcio(league_id, team_id):
     """Conta le assenze recenti per una squadra (chiamato solo per gare approvate +EV)."""
+    return None
     if not league_id or not team_id:
         return None
     oggi = datetime.now(FUSO_IT)
