@@ -42,7 +42,8 @@ CAMPIONATI = [
     {"nome": "La Liga", "odds_key": "soccer_spain_la_liga", "api_football_id": 140},
     {"nome": "Ligue 1", "odds_key": "soccer_france_ligue_one", "api_football_id": 61},
     {"nome": "Champions League", "odds_key": "soccer_uefa_champs_league", "api_football_id": 2},
-]
+    {"nome": "Eredivisie", "odds_key": "soccer_netherlands_eredivisie", "api_football_id": 88},
+]   
 
 CSV_FIELDS = [
     "event_id",
