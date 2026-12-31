@@ -34,7 +34,10 @@ KELLY_FRACTION = 0.25
 MAX_STAKE_PCT = 5.0 
 BANKROLL_EURO = 100.0
 SHARP_BOOKMAKER = "pinnacle"
-DROPPING_ODDS_PCT = 5.0
+DROPPING_ODDS_PCT = 5.0  
+MIN_ORE_PREMATCH = 0.33      # ~20 minuti minimi prima del calcio d'inizio
+MAX_ORE_PREMATCH = 48.0      # massimo 48 ore prima
+MAX_ESPOSIZIONE_GIORNO = 20.0  # massimo 20% del bankroll al giorno (20 € su 100 €)
 
 CAMPIONATI = [
     {"nome": "Serie A", "odds_key": "soccer_italy_serie_a", "api_football_id": 135},
@@ -528,6 +531,9 @@ for camp in CAMPIONATI:
                 chiavi_esistenti[key]["closing_fair"] = f"{cf:.4f}"
                 q_orig = float(chiavi_esistenti[key]["quota"])
                 chiavi_esistenti[key]["clv_pct"] = f"{((q_orig / cf) - 1.0) * 100.0:.2f}"
+        ore_mancanti = (start_dt - ORA_UTC).total_seconds() / 3600.0
+        if not (MIN_ORE_PREMATCH <= ore_mancanti <= MAX_ORE_PREMATCH):
+            continue
 
         best_soft = estrai_migliori_soft(p["bookmakers"], fair_probs)
 
@@ -602,6 +608,13 @@ salva_storico(storico)
 
 # Controlla infortuni solo sulle prime 5 giocate approvate (risparmia chiamate API)
 giocate_ev.sort(key=lambda x: x["ev"], reverse=True)
+esposizione = 0.0
+giocate_filtrate = []
+for g in giocate_ev:
+    if esposizione + g["stake"] <= MAX_ESPOSIZIONE_GIORNO:
+        giocate_filtrate.append(g)
+        esposizione += g["stake"]
+giocate_ev = giocate_filtrate
 check_inf = 0
 for g in giocate_ev[:10]:
     if g["league_id"] and check_inf < 5:
