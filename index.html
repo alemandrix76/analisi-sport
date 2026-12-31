@@ -264,6 +264,23 @@
         <h2>Curva del Profitto Cumulato (% Bankroll)</h2>
         <canvas id="chartProfitto" height="100"></canvas>
     </section>
+        <section class="panel" style="margin-bottom: 20px;">
+        <h2>Performance per Campionato (CLV &amp; Profitto)</h2>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Campionato</th>
+                        <th>Giocate</th>
+                        <th>Chiuse</th>
+                        <th>CLV Medio</th>
+                        <th>Profitto %</th>
+                    </tr>
+                </thead>
+                <tbody id="tbodyCampionati"></tbody>
+            </table>
+        </div>
+    </section>
 
     <section class="panel">
       <h2>Elenco Segnalazioni</h2>
@@ -522,7 +539,50 @@
         });
     }
     }
+        // Tabella CLV e Profitto per Campionato
+    const statsCamp = {};
+    tutteLeRighe.forEach(r => {
+        const c = r.campionato || 'Altro';
+        if (!statsCamp[c]) {
+            statsCamp[c] = { tot: 0, chiuse: 0, clvSum: 0, clvCount: 0, profSum: 0 };
+        }
+        statsCamp[c].tot += 1;
 
+        const clv = parseFloat(String(r.clv_pct ?? '').replace(',', '.'));
+        if (!isNaN(clv)) {
+            statsCamp[c].clvSum += clv;
+            statsCamp[c].clvCount += 1;
+        }
+
+        const s = (r.stato || '').toUpperCase();
+        if (s === 'WIN' || s === 'WON' || s === 'VINTA' || s === 'LOSS' || s === 'LOST' || s === 'PERSA') {
+            statsCamp[c].chiuse += 1;
+            const p = parseFloat(String(r.profitto_pct ?? r.profitto ?? '0').replace(',', '.'));
+            if (!isNaN(p)) statsCamp[c].profSum += p;
+        }
+    });
+
+    const tbodyCamp = document.getElementById('tbodyCampionati');
+    if (tbodyCamp) {
+        tbodyCamp.innerHTML = Object.entries(statsCamp)
+            .sort((a, b) => b[1].profSum - a[1].profSum)
+            .map(([camp, d]) => {
+                const clvMed = d.clvCount ? (d.clvSum / d.clvCount) : 0;
+                const clvColor = clvMed >= 0 ? '#22c55e' : '#f43f5e';
+                const profColor = d.profSum >= 0 ? '#22c55e' : '#f43f5e';
+                return `
+                    <tr>
+                        <td><strong>${camp}</strong></td>
+                        <td>${d.tot}</td>
+                        <td>${d.chiuse}</td>
+                        <td style="color:${clvColor}; font-weight:600;">${clvMed >= 0 ? '+' : ''}${clvMed.toFixed(2)}%</td>
+                        <td style="color:${profColor}; font-weight:600;">${d.profSum >= 0 ? '+' : ''}${d.profSum.toFixed(2)}%</td>
+                    </tr>
+                `;
+            }).join('');
+    }
+    }
+   
     function badgeStato(stato) {
       const s = (stato || '').toUpperCase();
       if (s === 'PENDING') return '<span class="badge badge-pending">PENDING</span>';
