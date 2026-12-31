@@ -381,7 +381,7 @@
       const chiuse = totali - pending;
 
       const evs = tutteLeRighe.map(r => num(r.ev_pct)).filter(v => v !== null);
-      const clvs = tutteLeRighe.map(r => num(r.clv_pct)).filter(v => v !== null);
+      const clvs = tutteLeRighe.filter(r => r.stato.toUpperCase() !== 'PENDING').map(r => num(r.clv_pct)).filter(v => v !== null);
       const quote = tutteLeRighe.map(r => num(r.quota)).filter(v => v !== null);
       const profs = tutteLeRighe.map(r => num(r.profitto_pct)).filter(v => v !== null);
 
