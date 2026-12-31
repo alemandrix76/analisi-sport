@@ -198,8 +198,27 @@ def conta_infortuni_calcio(league_id, team_id):
         return None
 
 
+def rimuovi_margine_power(prices):
+    """Rimuove il margine del bookmaker con il metodo Power (bisezione)."""
+    raw = [1.0 / p for p in prices]
+    inv_sum = sum(raw)
+    if inv_sum <= 1.0 or any(p <= 1.0 for p in prices):
+        return [r / inv_sum for r in raw]
+    lo, hi = 1.0, 20.0
+    for _ in range(50):
+        mid = (lo + hi) / 2.0
+        s = sum(r ** mid for r in raw)
+        if s > 1.0:
+            lo = mid
+        else:
+            hi = mid
+    k = (lo + hi) / 2.0
+    probs = [r ** k for r in raw]
+    total = sum(probs)
+    return [pr / total for pr in probs]
+
+
 def calcola_fair_probs_pinnacle(bookmakers):
-    """Restituisce dizionario {esito: (prob_reale, tipo_mercato)} per h2h, totals e spreads."""
     fair = {}
     for bm in bookmakers:
         if bm.get("key") != SHARP_BOOKMAKER:
@@ -209,11 +228,10 @@ def calcola_fair_probs_pinnacle(bookmakers):
             if mkey == "h2h":
                 outcomes = [o for o in m.get("outcomes", []) if o.get("price", 0) > 0]
                 if len(outcomes) in (2, 3):
-                    inv_sum = sum(1.0 / o["price"] for o in outcomes)
-                    if inv_sum > 0:
-                        tipo = "1X2" if len(outcomes) == 3 else "ML"
-                        for o in outcomes:
-                            fair[o["name"]] = ((1.0 / o["price"]) / inv_sum, tipo)
+                    probs = rimuovi_margine_power([o["price"] for o in outcomes])
+                    tipo = "1X2" if len(outcomes) == 3 else "ML"
+                    for o, pr in zip(outcomes, probs):
+                        fair[o["name"]] = (pr, tipo)
             elif mkey == "totals":
                 by_point = {}
                 for o in m.get("outcomes", []):
@@ -223,11 +241,10 @@ def calcola_fair_probs_pinnacle(bookmakers):
                         by_point.setdefault(float(pt), []).append(o)
                 for pt, outs in by_point.items():
                     if len(outs) == 2:
-                        inv_sum = sum(1.0 / o["price"] for o in outs)
-                        if inv_sum > 0:
-                            for o in outs:
-                                label = f"{o['name']} {pt:g}"
-                                fair[label] = ((1.0 / o["price"]) / inv_sum, "U/O")
+                        probs = rimuovi_margine_power([o["price"] for o in outs])
+                        for o, pr in zip(outs, probs):
+                            label = f"{o['name']} {pt:g}"
+                            fair[label] = (pr, "U/O")
             elif mkey == "spreads":
                 by_abs = {}
                 for o in m.get("outcomes", []):
@@ -237,12 +254,11 @@ def calcola_fair_probs_pinnacle(bookmakers):
                         by_abs.setdefault(round(abs(float(pt)), 2), []).append(o)
                 for _, outs in by_abs.items():
                     if len(outs) == 2:
-                        inv_sum = sum(1.0 / o["price"] for o in outs)
-                        if inv_sum > 0:
-                            for o in outs:
-                                pt = float(o["point"])
-                                label = f"{o['name']} {pt:+g}"
-                                fair[label] = ((1.0 / o["price"]) / inv_sum, "AH")
+                        probs = rimuovi_margine_power([o["price"] for o in outs])
+                        for o, pr in zip(outs, probs):
+                            pt = float(o["point"])
+                            label = f"{o['name']} {pt:+g}"
+                            fair[label] = (pr, "AH")
         break
     return fair if fair else None
 
