@@ -260,6 +260,10 @@
         <canvas id="chartBook" height="220"></canvas>
       </div>
     </section>
+        <section class="panel" style="margin-bottom: 20px;">
+        <h2>Curva del Profitto Cumulato (% Bankroll)</h2>
+        <canvas id="chartProfitto" height="100"></canvas>
+    </section>
 
     <section class="panel">
       <h2>Elenco Segnalazioni</h2>
@@ -459,6 +463,56 @@
           }
         }
       });
+          // Curva del profitto cumulato (% bankroll)
+    const chiuse = tutteLeRighe
+        .filter(r => {
+            const s = (r.stato || '').toUpperCase();
+            return s === 'WIN' || s === 'WON' || s === 'VINTA' || s === 'LOSS' || s === 'LOST' || s === 'PERSA';
+        })
+        .sort((a, b) => (a.data_segnale || a.data || '').localeCompare(b.data_segnale || b.data || ''));
+
+    let cumulato = 0;
+    const profLabels = ['Start'];
+    const profData = [0];
+
+    chiuse.forEach((r, i) => {
+        const p = parseFloat(String(r.profitto_pct ?? r.profitto ?? '0').replace(',', '.'));
+        if (!isNaN(p)) {
+            cumulato += p;
+            profLabels.push(r.data_segnale || r.data || ('#' + (i + 1)));
+            profData.push(Number(cumulato.toFixed(2)));
+        }
+    });
+
+    if (window.chartProfittoObj) window.chartProfittoObj.destroy();
+    const ctxProf = document.getElementById('chartProfitto');
+    if (ctxProf) {
+        window.chartProfittoObj = new Chart(ctxProf, {
+            type: 'line',
+            data: {
+                labels: profLabels,
+                datasets: [{
+                    label: 'Profitto cumulato (%)',
+                    data: profData,
+                    borderColor: cumulato >= 0 ? '#22c55e' : '#f43f5e',
+                    backgroundColor: cumulato >= 0 ? 'rgba(34, 197, 94, 0.15)' : 'rgba(244, 63, 94, 0.15)',
+                    borderWidth: 2,
+                    fill: true,
+                    tension: 0.25,
+                    pointRadius: 3
+                }]
+            },
+            options: {
+                plugins: {
+                    legend: { display: false }
+                },
+                scales: {
+                    x: { ticks: { color: '#94a3b8' }, grid: { display: false } },
+                    y: { ticks: { color: '#94a3b8' }, grid: { color: '#24324d' } }
+                }
+            }
+        });
+    }
     }
 
     function badgeStato(stato) {
