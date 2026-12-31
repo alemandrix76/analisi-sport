@@ -2,6 +2,8 @@ import csv
 import math
 import os
 import requests
+import urllib.parse
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -27,7 +29,7 @@ CSV_FILE = "storico_giocate.csv"
 # --- PARAMETRI MOTORE +EV ---
 MIN_QUOTA = 1.40
 MAX_QUOTA = 3.50
-BOOKMAKER_WHITELIST = ["bet365"]
+BOOKMAKER_WHITELIST = ["william hill", "888sport", "codere", "marathon", "unibet", "betsson", "betclic"]
 MIN_EV = 0.02
 MAX_EV = 0.15
 KELLY_FRACTION = 0.25
@@ -85,8 +87,7 @@ def salva_storico(righe):
 
 
 def carica_classifica_calcio(league_id):
-    """Restituisce classifica e statistiche casa/trasferta per calcolo Poisson."""    
-    return {}, 1.35
+    """Restituisce classifica e statistiche casa/trasferta per calcolo Poisson."""
     if not league_id:
         return {}, 1.35
     oggi = datetime.now(FUSO_IT)
@@ -171,7 +172,6 @@ def stima_poisson(st_c, st_t, media_lega):
 
 def conta_infortuni_calcio(league_id, team_id):
     """Conta le assenze recenti per una squadra (chiamato solo per gare approvate +EV)."""
-    return None
     if not league_id or not team_id:
         return None
     oggi = datetime.now(FUSO_IT)
@@ -477,6 +477,79 @@ def segmenta_statistiche(storico, campo):
     return gruppi
 
 
+KEYWORDS_RISCHIO = ["injury", "injured", "out", "ruled out", "suspended", "miss", "doubt", "benched"]
+
+
+def cerca_news_partita(squadra_casa, squadra_ospite, max_news=2):
+    query = urllib.parse.quote(f'"{squadra_casa}" "{squadra_ospite}" (injury OR lineup OR suspended OR out) when:1d')
+    url = f"https://news.google.com/rss/search?q={query}&hl=en-GB&gl=GB&ceid=GB:en"
+    try:
+        r = requests.get(url, timeout=8)
+        if r.status_code != 200:
+            return []
+        root = ET.fromstring(r.content)
+        return [item.findtext("title") for item in root.findall("./channel/item")[:max_news] if item.findtext("title")]
+    except Exception:
+        return []
+
+
+def calcola_pronostico_sincronizzato(ev_pct, drop_pct, news_titoli, squadra_target, inf_target=None):
+    score = 0
+    note = []
+
+    # 1. Base matematica (EV) - max 50 pt
+    if ev_pct >= 6.0:
+        score += 50
+    elif ev_pct >= 3.5:
+        score += 40
+    elif ev_pct >= 2.0:
+        score += 25
+    else:
+        return None
+
+    # 2. Conferma di mercato (dropping odds) - max 25 pt
+    if drop_pct >= 5.0:
+        score += 25
+        note.append(f"Sharp in forte calo (-{drop_pct:.1f}%)")
+    elif drop_pct >= 2.0:
+        score += 15
+        note.append(f"Leggero calo quota (-{drop_pct:.1f}%)")
+    elif drop_pct < -2.0:
+        score -= 15
+        note.append(f"ATTENZIONE: quota in salita (+{abs(drop_pct):.1f}%)")
+
+    # 3. Check news/infortuni - max 25 pt
+    rischio_news = False
+    for titolo in news_titoli:
+        t = titolo.lower()
+        if any(k in t for k in KEYWORDS_RISCHIO) and squadra_target.lower() in t:
+            rischio_news = True
+            break
+
+    if inf_target is not None and inf_target >= 4:
+        score -= 15
+        note.append(f"ALLERTA API: {inf_target} assenze recenti")
+    if rischio_news:
+        score -= 20
+        note.append("ALLERTA NEWS: possibile assenza chiave")
+    elif not news_titoli:
+        score += 15
+        note.append("Nessuna news critica (24h)")
+    else:
+        score += 25
+        note.append("News favorevoli o neutre")
+
+    score = max(0, min(100, score))
+    if score >= 75:
+        semaforo, verdetto = "🟢 VERDE", "CONFERMATO"
+    elif score >= 55:
+        semaforo, verdetto = "🟡 GIALLO", "CAUTELA (stake ridotto)"
+    else:
+        semaforo, verdetto = "🔴 ROSSO", "SALTARE"
+
+    return {"score": score, "semaforo": semaforo, "verdetto": verdetto, "note": note, "news": news_titoli[:2]}
+
+
 storico = carica_storico()
 chiavi_esistenti = {(r["event_id"], r["esito"]): r for r in storico}
 
@@ -507,7 +580,7 @@ for camp in CAMPIONATI:
         print(f"[Odds API] {camp['nome']} -> status {r.status_code}")
         continue
 
-        classifica, media_lega = carica_classifica_calcio(camp["api_football_id"]) if camp["api_football_id"] else ({}, {})
+    classifica, media_lega = carica_classifica_calcio(camp["api_football_id"]) if camp["api_football_id"] else ({}, {})
 
     for p in r.json():
         start_dt = datetime.fromisoformat(p["commence_time"].replace("Z", "+00:00"))
@@ -606,23 +679,51 @@ for camp in CAMPIONATI:
 
 salva_storico(storico)
 
-# Controlla infortuni solo sulle prime 5 giocate approvate (risparmia chiamate API)
+# Ordina per EV, filtro anti-doppia giocata sullo stesso match e limite esposizione giornaliera
 giocate_ev.sort(key=lambda x: x["ev"], reverse=True)
+partite_viste = set()
+uniche = []
+for g in giocate_ev:
+    if g["partita"] not in partite_viste:
+        partite_viste.add(g["partita"])
+        uniche.append(g)
+
 esposizione = 0.0
 giocate_filtrate = []
-for g in giocate_ev:
+for g in uniche:
     if esposizione + g["stake"] <= MAX_ESPOSIZIONE_GIORNO:
         giocate_filtrate.append(g)
         esposizione += g["stake"]
 giocate_ev = giocate_filtrate
+
 check_inf = 0
 for g in giocate_ev[:10]:
+    inf_c = inf_t = None
     if g["league_id"] and check_inf < 5:
         inf_c = conta_infortuni_calcio(g["league_id"], g["home_id"])
         inf_t = conta_infortuni_calcio(g["league_id"], g["away_id"])
         if inf_c is not None and inf_t is not None and (inf_c > 0 or inf_t > 0):
             g["extra"].append(f"Assenze recenti (10gg): Casa {inf_c} | Trasf {inf_t}")
         check_inf += 1
+
+    # Calcola drop % dallo storico se già presente
+    drop_pct = 0.0
+    for r_st in storico:
+        if r_st.get("partita") == g["partita"] and r_st.get("esito") == g["esito"]:
+            try:
+                fi = float(r_st.get("fair_iniziale") or 0)
+                cf = float(r_st.get("closing_fair") or 0)
+                if fi > 1.0 and cf > 1.0:
+                    drop_pct = ((fi - cf) / fi) * 100.0
+            except ValueError:
+                pass
+            break
+
+    casa_nome, trasf_nome = g["partita"].split(" - ", 1)
+    squadra_target = trasf_nome if trasf_nome.lower() in g["esito"].lower() else casa_nome
+    inf_target = inf_t if squadra_target == trasf_nome else inf_c
+    news = cerca_news_partita(casa_nome, trasf_nome)
+    g["sync"] = calcola_pronostico_sincronizzato(g["ev"], drop_pct, news, squadra_target, inf_target)
 
 oggi_str = datetime.now(FUSO_IT).strftime("%d/%m/%Y")
 righe = [f"REPORT +EV {oggi_str}"]
@@ -631,16 +732,22 @@ righe.append(f"Archivio CSV: +{nuove_salvate} nuove | {chiuse_ora} chiuse oggi")
 righe.append("")
 
 if not giocate_ev:
-    righe.append("Nessuna giocata con valore (+EV) trovata oggi su Bet365.")
+    righe.append("Nessuna giocata con valore (+EV) trovata oggi.")
 else:
-    righe.append(f"GIOCATE APPROVATE ({len(giocate_ev)}):")
+    righe.append(f"PRONOSTICI SINCRONIZZATI ({len(giocate_ev)}):")
     for g in giocate_ev[:10]:
+        s = g.get("sync") or {"semaforo": "⚪", "score": 0, "verdetto": "-", "note": [], "news": []}
         righe.append("")
+        righe.append(f"{s['semaforo']} ({s['score']}/100) — {s['verdetto']}")
         righe.append(f"[{g['campionato']}] {g['partita']} ({g['orario']})")
         righe.append(f"{g['tipo']} | {g['esito']} @ {g['quota']:.2f} ({g['bm']})")
         righe.append(f"Fair: {g['fair']:.2f} | EV: +{g['ev']:.1f}% | Stake: {g['stake']:.2f}% ({g['stake'] * BANKROLL_EURO / 100.0:.2f} €)")
         for line in g["extra"]:
             righe.append(line)
+        for n in s["note"]:
+            righe.append(f"• {n}")
+        for t in s["news"]:
+            righe.append(f"📰 {t}")
 
 alerts = []
 for r in storico:
