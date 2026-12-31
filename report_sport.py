@@ -38,13 +38,10 @@ DROPPING_ODDS_PCT = 5.0
 CAMPIONATI = [
     {"nome": "Serie A", "odds_key": "soccer_italy_serie_a", "api_football_id": 135},
     {"nome": "Premier League", "odds_key": "soccer_epl", "api_football_id": 39},
-    {"nome": "Bundesliga", "odds_key": "soccer_germany_bundesliga", "api_football_id": 78},
-    {"nome": "La Liga", "odds_key": "soccer_spain_la_liga", "api_football_id": 140},
-    {"nome": "Ligue 1", "odds_key": "soccer_france_ligue_one", "api_football_id": 61},
     {"nome": "Champions League", "odds_key": "soccer_uefa_champs_league", "api_football_id": 2},
-    {"nome": "Eredivisie", "odds_key": "soccer_netherlands_eredivisie", "api_football_id": 88},
-]   
-
+    {"nome": "NBA", "odds_key": "basketball_nba", "api_football_id": None},
+    {"nome": "EuroLega", "odds_key": "basketball_euroleague", "api_football_id": None},
+] 
 CSV_FIELDS = [
     "event_id",
     "data_segnale",
@@ -490,7 +487,7 @@ for camp in CAMPIONATI:
         print(f"[Odds API] {camp['nome']} -> status {r.status_code}")
         continue
 
-    classifica, media_lega = carica_classifica_calcio(camp["api_football_id"])
+        classifica, media_lega = carica_classifica_calcio(camp["api_football_id"]) if camp["api_football_id"] else ({}, {})
 
     for p in r.json():
         start_dt = datetime.fromisoformat(p["commence_time"].replace("Z", "+00:00"))
