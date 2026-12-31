@@ -26,7 +26,7 @@ CSV_FILE = "storico_giocate.csv"
 
 # --- PARAMETRI MOTORE +EV ---
 MIN_QUOTA = 1.40
-MAX_QUOTA = 4.50
+MAX_QUOTA = 3.50
 BOOKMAKER_WHITELIST = ["bet365"]
 MIN_EV = 0.02
 MAX_EV = 0.15
