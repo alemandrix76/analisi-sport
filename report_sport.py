@@ -583,7 +583,7 @@ for camp in CAMPIONATI:
     classifica, media_lega = carica_classifica_calcio(camp["api_football_id"]) if camp["api_football_id"] else ({}, {})
 
     for p in r.json():
-        print("BOOKMAKERS TROVATI:", [b.get("title") for b in p.get("bookmakers", [])])
+        
         start_dt = datetime.fromisoformat(p["commence_time"].replace("Z", "+00:00"))
         if start_dt <= ORA_UTC or not p.get("bookmakers"):
             continue
