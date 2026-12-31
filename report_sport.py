@@ -31,7 +31,8 @@ BOOKMAKER_WHITELIST = ["bet365"]
 MIN_EV = 0.02
 MAX_EV = 0.15
 KELLY_FRACTION = 0.25
-MAX_STAKE_PCT = 5.0
+MAX_STAKE_PCT = 5.0 
+BANKROLL_EURO = 100.0
 SHARP_BOOKMAKER = "pinnacle"
 DROPPING_ODDS_PCT = 5.0
 
@@ -624,7 +625,7 @@ else:
         righe.append("")
         righe.append(f"[{g['campionato']}] {g['partita']} ({g['orario']})")
         righe.append(f"{g['tipo']} | {g['esito']} @ {g['quota']:.2f} ({g['bm']})")
-        righe.append(f"Fair: {g['fair']:.2f} | EV: +{g['ev']:.1f}% | Stake: {g['stake']:.2f}%")
+        righe.append(f"Fair: {g['fair']:.2f} | EV: +{g['ev']:.1f}% | Stake: {g['stake']:.2f}% ({g['stake'] * BANKROLL_EURO / 100.0:.2f} €)")
         for line in g["extra"]:
             righe.append(line)
 
@@ -673,6 +674,11 @@ else:
 
 righe.append("")
 righe.append(f"Crediti: {crediti_rimasti}")
+try:
+    if int(crediti_rimasti) < 100:
+        righe.append("⚠️ ATTENZIONE: crediti API quasi esauriti (< 100)!")
+except (ValueError, TypeError):
+    pass
 
 messaggio = "\n".join(righe)
 print(messaggio)
