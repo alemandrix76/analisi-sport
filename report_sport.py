@@ -1,5 +1,6 @@
 import csv
 import html
+import json
 import math
 import os
 import requests
@@ -26,6 +27,7 @@ TG_CHAT_ID = get_secret("TELEGRAM_CHAT_ID")
 FUSO_IT = ZoneInfo("Europe/Rome")
 ORA_UTC = datetime.now(timezone.utc)
 CSV_FILE = "storico_giocate.csv"
+SNAPSHOT_FILE = "snapshot_pinnacle.json"
 
 # --- PARAMETRI MOTORE +EV ---
 USE_API_FOOTBALL = False     # Metti True solo se hai un piano API-Football a pagamento
@@ -34,15 +36,18 @@ MAX_QUOTA = 3.50
 BOOKMAKER_WHITELIST = ["william hill", "888sport", "codere", "marathon", "unibet", "betsson", "betclic"]
 MIN_EV = 0.02
 MAX_EV = 0.15
+QUASI_EV_MIN = 0.00          # Fascia "Quasi +EV": da 0% a MIN_EV (2%)
 KELLY_FRACTION = 0.25
 MAX_STAKE_PCT = 5.0
 BANKROLL_EURO = 100.0
 SHARP_BOOKMAKER = "pinnacle"
 DROPPING_ODDS_PCT = 5.0
+FAVORITA_TRAPPOLA_QUOTA = 1.90
 MIN_ORE_PREMATCH = 0.33      # ~20 minuti minimi prima del calcio d'inizio
 MAX_ORE_PREMATCH = 48.0      # massimo 48 ore prima
 MAX_ESPOSIZIONE_GIORNO = 20.0
 MAX_ALERT_PER_LEGA = 3       # massimo alert per singolo campionato nel Radar Emergenze
+MAX_BTTS_RADAR = 3           # max partite su cui chiedere BTTS (1 credito/partita)
 
 CAMPIONATI = [
     {"nome": "Premier League", "odds_key": "soccer_epl", "api_football_id": 39, "lang": "en"},
@@ -85,7 +90,6 @@ KEYWORDS_RISCHIO_IT = [
 
 
 def traduci_in_italiano(testo):
-    """Traduce un titolo in italiano usando l'endpoint pubblico gratuito (fallback: originale)."""
     if not testo:
         return testo
     try:
@@ -119,118 +123,22 @@ def salva_storico(righe):
             writer.writerow({k: r.get(k, "") for k in CSV_FIELDS})
 
 
-def carica_classifica_calcio(league_id):
-    if not USE_API_FOOTBALL or not league_id or not APISPORTS_KEY:
-        return {}, 1.35
-    oggi = datetime.now(FUSO_IT)
-    stagione = oggi.year if oggi.month >= 7 else oggi.year - 1
+def carica_snapshot():
+    if not os.path.exists(SNAPSHOT_FILE):
+        return {}
     try:
-        r = requests.get(
-            "https://v3.football.api-sports.io/standings",
-            headers={"x-apisports-key": APISPORTS_KEY},
-            params={"league": league_id, "season": stagione},
-            timeout=12,
-        )
-        payload = r.json()
-        if r.status_code != 200 or payload.get("errors"):
-            print(f"[API-Football] league={league_id} status={r.status_code} errors={payload.get('errors')}")
-            return {}, 1.35
-        data = payload.get("response", [])
-        if not data:
-            return {}, 1.35
-        tabella = data[0]["league"]["standings"][0]
-        mappa = {}
-        tot_gol = 0
-        tot_gare = 0
-        for row in tabella:
-            home = row.get("home") or {}
-            away = row.get("away") or {}
-            h_g = max(home.get("played") or 0, 1)
-            a_g = max(away.get("played") or 0, 1)
-            h_gf = (home.get("goals") or {}).get("for") or 0
-            h_ga = (home.get("goals") or {}).get("against") or 0
-            a_gf = (away.get("goals") or {}).get("for") or 0
-            a_ga = (away.get("goals") or {}).get("against") or 0
-            tot_gol += h_gf + a_gf
-            tot_gare += (home.get("played") or 0) + (away.get("played") or 0)
-            mappa[row["team"]["name"].lower()] = {
-                "id": row["team"]["id"],
-                "rank": row["rank"],
-                "pts": row["points"],
-                "form": row.get("form") or "-",
-                "home_gf_pg": h_gf / h_g,
-                "home_ga_pg": h_ga / h_g,
-                "away_gf_pg": a_gf / a_g,
-                "away_ga_pg": a_ga / a_g,
-            }
-        media_lega = (tot_gol / tot_gare) if tot_gare > 0 else 1.35
-        return mappa, media_lega
+        with open(SNAPSHOT_FILE, mode="r", encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
-        return {}, 1.35
+        return {}
 
 
-def trova_stats(nome_team, mappa):
-    t = nome_team.lower()
-    if t in mappa:
-        return mappa[t]
-    for k, v in mappa.items():
-        if k in t or t in k:
-            return v
-    return None
-
-
-def stima_poisson(st_c, st_t, media_lega):
-    if not st_c or not st_t or media_lega <= 0:
-        return None
-    att_c = st_c["home_gf_pg"] / media_lega
-    dif_t = st_t["away_ga_pg"] / media_lega
-    att_t = st_t["away_gf_pg"] / media_lega
-    dif_c = st_c["home_ga_pg"] / media_lega
-
-    lam_c = max(0.2, min(4.0, att_c * dif_t * media_lega))
-    lam_t = max(0.2, min(4.0, att_t * dif_c * media_lega))
-
-    def p_poiss(k, lam):
-        return (lam ** k) * math.exp(-lam) / math.factorial(k)
-
-    p_under_25 = sum(
-        p_poiss(gh, lam_c) * p_poiss(ga, lam_t)
-        for gh in range(3)
-        for ga in range(3 - gh)
-    )
-    p_over_25 = max(0.0, min(100.0, (1.0 - p_under_25) * 100.0))
-    return lam_c, lam_t, p_over_25
-
-
-def conta_infortuni_calcio(league_id, team_id):
-    if not USE_API_FOOTBALL or not league_id or not team_id or not APISPORTS_KEY:
-        return None
-    oggi = datetime.now(FUSO_IT)
-    stagione = oggi.year if oggi.month >= 7 else oggi.year - 1
+def salva_snapshot(snap):
     try:
-        r = requests.get(
-            "https://v3.football.api-sports.io/injuries",
-            headers={"x-apisports-key": APISPORTS_KEY},
-            params={"league": league_id, "season": stagione, "team": team_id},
-            timeout=10,
-        )
-        payload = r.json()
-        if r.status_code != 200 or payload.get("errors"):
-            return None
-        resp = payload.get("response", [])
-        if not resp:
-            return 0
-        soglia = (oggi - timedelta(days=10)).strftime("%Y-%m-%d")
-        giocatori = set()
-        for item in resp:
-            data_fix = (item.get("fixture") or {}).get("date", "")[:10]
-            if data_fix >= soglia:
-                nome = (item.get("player") or {}).get("name")
-                if nome:
-                    giocatori.add(nome)
-        return len(giocatori)
-    except Exception:
-        return None
+        with open(SNAPSHOT_FILE, mode="w", encoding="utf-8") as f:
+            json.dump(snap, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[Snapshot] Errore salvataggio: {e}")
 
 
 def rimuovi_margine_power(prices):
@@ -283,24 +191,106 @@ def calcola_fair_probs_pinnacle(bookmakers):
     return fair if fair else None
 
 
-def estrai_quote_pinnacle_1x2(bookmakers, home, away):
+def estrai_quote_pinnacle_radar(bookmakers, home, away):
+    """Restituisce testo con 1X2 e U/O 2.5 (Pinnacle + Soglia +EV) e mappa quote raw 1X2."""
+    righe_out = []
+    q_raw_1x2 = {}
     for bm in bookmakers:
         if bm.get("key") != SHARP_BOOKMAKER:
             continue
         for m in bm.get("markets", []):
             if m.get("key") == "h2h":
-                mappa = {o.get("name"): o.get("price") for o in m.get("outcomes", [])}
-                parts = []
-                if home in mappa:
-                    parts.append(f"1 {mappa[home]:.2f}")
-                if "Draw" in mappa:
-                    parts.append(f"X {mappa['Draw']:.2f}")
-                if away in mappa:
-                    parts.append(f"2 {mappa[away]:.2f}")
-                if parts:
-                    return " | ".join(parts)
+                outcomes = [o for o in m.get("outcomes", []) if o.get("price", 0) > 0]
+                if len(outcomes) == 3:
+                    probs = rimuovi_margine_power([o["price"] for o in outcomes])
+                    mappa = {o["name"]: (o["price"], pr) for o, pr in zip(outcomes, probs)}
+                    parts_pin, parts_min = [], []
+                    for label, key in (("1", home), ("X", "Draw"), ("2", away)):
+                        if key in mappa:
+                            q_pin, pr_fair = mappa[key]
+                            q_raw_1x2[label] = q_pin
+                            q_min = (1.0 / pr_fair) * (1.0 + MIN_EV)
+                            parts_pin.append(f"{label} {q_pin:.2f}")
+                            parts_min.append(f"{label} ≥{q_min:.2f}")
+                    if parts_pin:
+                        righe_out.append(f"Pinnacle: {' | '.join(parts_pin)}")
+                        righe_out.append(f"🎯 Soglia 1X2: {' | '.join(parts_min)}")
+            elif m.get("key") == "totals":
+                outs_25 = [
+                    o for o in m.get("outcomes", [])
+                    if o.get("point") is not None and abs(float(o["point"]) - 2.5) < 1e-6 and o.get("price", 0) > 0
+                ]
+                if len(outs_25) == 2:
+                    probs = rimuovi_margine_power([o["price"] for o in outs_25])
+                    mappa = {o["name"]: (o["price"], pr) for o, pr in zip(outs_25, probs)}
+                    parts_pin, parts_min = [], []
+                    for label, key in (("O2.5", "Over"), ("U2.5", "Under")):
+                        if key in mappa:
+                            q_pin, pr_fair = mappa[key]
+                            q_min = (1.0 / pr_fair) * (1.0 + MIN_EV)
+                            parts_pin.append(f"{label} {q_pin:.2f}")
+                            parts_min.append(f"{label} ≥{q_min:.2f}")
+                    if parts_pin:
+                        righe_out.append(f"U/O 2.5: {' | '.join(parts_pin)}  (🎯 {' | '.join(parts_min)})")
         break
-    return "n/d"
+    if not righe_out:
+        return ["Pinnacle: n/d"], q_raw_1x2
+    return righe_out, q_raw_1x2
+
+
+def estrai_btts_pinnacle(odds_key, event_id):
+    """Chiama l'endpoint /events/{id}/odds per il solo mercato btts (1 credito)."""
+    try:
+        r = requests.get(
+            f"https://api.the-odds-api.com/v4/sports/{odds_key}/events/{event_id}/odds",
+            params={
+                "apiKey": ODDS_KEY,
+                "regions": "eu",
+                "markets": "btts",
+                "oddsFormat": "decimal",
+            },
+            timeout=10,
+        )
+        if r.status_code != 200:
+            return None, r.headers.get("x-requests-remaining")
+        cred = r.headers.get("x-requests-remaining")
+        data = r.json()
+        for bm in data.get("bookmakers", []):
+            if bm.get("key") != SHARP_BOOKMAKER:
+                continue
+            for m in bm.get("markets", []):
+                if m.get("key") == "btts":
+                    outs = [o for o in m.get("outcomes", []) if o.get("price", 0) > 0]
+                    if len(outs) == 2:
+                        probs = rimuovi_margine_power([o["price"] for o in outs])
+                        mappa = {o["name"]: (o["price"], pr) for o, pr in zip(outs, probs)}
+                        if "Yes" in mappa:
+                            q_yes, pr_yes = mappa["Yes"]
+                            q_min = (1.0 / pr_yes) * (1.0 + MIN_EV)
+                            return f"Goal (Sì): {q_yes:.2f} (🎯 ≥{q_min:.2f})", cred
+        return None, cred
+    except Exception:
+        return None, None
+
+
+def estrai_quote_pinnacle_flat(bookmakers):
+    """Mappa compatta {esito: quota} per snapshot Dropping Odds globale."""
+    flat = {}
+    for bm in bookmakers:
+        if bm.get("key") != SHARP_BOOKMAKER:
+            continue
+        for m in bm.get("markets", []):
+            if m.get("key") == "h2h":
+                for o in m.get("outcomes", []):
+                    if o.get("price", 0) > 0:
+                        flat[o["name"]] = float(o["price"])
+            elif m.get("key") == "totals":
+                for o in m.get("outcomes", []):
+                    pt = o.get("point")
+                    if pt is not None and abs(float(pt) - 2.5) < 1e-6 and o.get("price", 0) > 0:
+                        flat[f"{o['name']} 2.5"] = float(o["price"])
+        break
+    return flat
 
 
 def estrai_migliori_soft(bookmakers, fair_probs):
@@ -382,16 +372,13 @@ def aggiorna_risultati(storico):
                 continue
 
             scores_map = {s["name"]: float(s["score"]) for s in ev["scores"] if s.get("score") is not None}
-            home = r["home_team"]
-            away = r["away_team"]
+            home, away = r["home_team"], r["away_team"]
             if home not in scores_map or away not in scores_map:
                 continue
 
             sh, sa = scores_map[home], scores_map[away]
-            quota = float(r["quota"])
-            stake = float(r["stake_pct"])
-            esito = r["esito"]
-            tipo = r.get("tipo", "")
+            quota, stake = float(r["quota"]), float(r["stake_pct"])
+            esito, tipo = r["esito"], r.get("tipo", "")
 
             if tipo == "U/O" or esito.startswith("Over ") or esito.startswith("Under "):
                 try:
@@ -410,13 +397,7 @@ def aggiorna_risultati(storico):
                     r["stato"] = "LOSS"
                     r["profitto_pct"] = f"{-stake:.4f}"
             else:
-                if sh > sa:
-                    vincitore = home
-                elif sa > sh:
-                    vincitore = away
-                else:
-                    vincitore = "Draw"
-
+                vincitore = home if sh > sa else (away if sa > sh else "Draw")
                 if esito == vincitore:
                     r["stato"] = "WIN"
                     r["profitto_pct"] = f"{stake * (quota - 1.0):.4f}"
@@ -428,7 +409,6 @@ def aggiorna_risultati(storico):
                 cf = float(r["closing_fair"])
                 if cf > 0:
                     r["clv_pct"] = f"{((quota / cf) - 1.0) * 100.0:.2f}"
-
             chiuse_ora += 1
 
     return chiuse_ora, crediti
@@ -476,7 +456,6 @@ def segmenta_statistiche(storico, campo):
 
 
 def cerca_news_partita(squadra_casa, squadra_ospite, lang="en", max_news=3):
-    """Restituisce lista di tuple (titolo, link) da Google News RSS (ultime 24h)."""
     if lang == "it":
         query_raw = f'"{squadra_casa}" "{squadra_ospite}" (infortunio OR infortunati OR squalificato OR assenti OR indisponibili OR formazione) when:1d'
         locale = "hl=it&gl=IT&ceid=IT:it"
@@ -508,10 +487,23 @@ def titolo_critico(titolo, lang="en"):
     return any(k in t for k in keywords)
 
 
-def calcola_pronostico_sincronizzato(ev_pct, drop_pct, news_items, squadra_target, lang="en", inf_target=None):
+def verifica_trappola_favorita(titolo_orig, casa, trasferta, q_raw_1x2):
+    """Rileva se la squadra favorita (quota < 1.90) è citata nella news critica."""
+    t_low = titolo_orig.lower()
+    q1 = q_raw_1x2.get("1")
+    q2 = q_raw_1x2.get("2")
+    casa_key = casa.lower().split()[0]
+    trasf_key = trasferta.lower().split()[0]
+    if q1 and q1 < FAVORITA_TRAPPOLA_QUOTA and (casa.lower() in t_low or casa_key in t_low):
+        return f"⚠️ RISCHIO TRAPPOLA: favorita {casa} ({q1:.2f}) in emergenza!"
+    if q2 and q2 < FAVORITA_TRAPPOLA_QUOTA and (trasferta.lower() in t_low or trasf_key in t_low):
+        return f"⚠️ RISCHIO TRAPPOLA: favorita {trasferta} ({q2:.2f}) in emergenza!"
+    return None
+
+
+def calcola_pronostico_sincronizzato(ev_pct, drop_pct, news_items, squadra_target, lang="en"):
     score = 0
     note = []
-
     if ev_pct >= 6.0:
         score += 50
     elif ev_pct >= 3.5:
@@ -531,15 +523,10 @@ def calcola_pronostico_sincronizzato(ev_pct, drop_pct, news_items, squadra_targe
         score -= 15
         note.append(f"ATTENZIONE: quota in salita (+{abs(drop_pct):.1f}%)")
 
-    rischio_news = False
-    for titolo, _ in news_items:
-        if titolo_critico(titolo, lang) and squadra_target.lower() in titolo.lower():
-            rischio_news = True
-            break
-
-    if inf_target is not None and inf_target >= 4:
-        score -= 15
-        note.append(f"ALLERTA API: {inf_target} assenze recenti")
+    rischio_news = any(
+        titolo_critico(titolo, lang) and squadra_target.lower() in titolo.lower()
+        for titolo, _ in news_items
+    )
     if rischio_news:
         score -= 20
         note.append("ALLERTA NEWS: possibile assenza chiave")
@@ -568,7 +555,6 @@ def calcola_pronostico_sincronizzato(ev_pct, drop_pct, news_items, squadra_targe
 
 
 def invia_telegram_html(righe_html):
-    """Divide il messaggio per righe così non spezza mai i tag HTML <a href='...'>."""
     blocchi = []
     corrente = ""
     for riga in righe_html:
@@ -597,11 +583,15 @@ def invia_telegram_html(righe_html):
 
 storico = carica_storico()
 chiavi_esistenti = {(r["event_id"], r["esito"]): r for r in storico}
+vecchio_snap = carica_snapshot()
+nuovo_snap = {}
 
 crediti_rimasti = "?"
 nuove_salvate = 0
 giocate_ev = []
+quasi_ev = []
 emergenze_radar = []
+dropping_globali = []
 partite_analizzate = 0
 partite_con_pinnacle = 0
 
@@ -629,12 +619,6 @@ for camp in CAMPIONATI:
         print(f"[Odds API] {camp['nome']} -> status {r.status_code}")
         continue
 
-    classifica, media_lega = (
-        carica_classifica_calcio(camp["api_football_id"])
-        if USE_API_FOOTBALL and camp["api_football_id"]
-        else ({}, 1.35)
-    )
-
     for p in r.json():
         start_dt = datetime.fromisoformat(p["commence_time"].replace("Z", "+00:00"))
         if start_dt <= ORA_UTC or not p.get("bookmakers"):
@@ -650,6 +634,24 @@ for camp in CAMPIONATI:
         casa, trasferta = p["home_team"], p["away_team"]
         orario_it = start_dt.astimezone(FUSO_IT).strftime("%d/%m %H:%M")
 
+        # --- PUNTO 1: SNAPSHOT & DROPPING ODDS SU TUTTE LE PARTITE ---
+        quote_flat = estrai_quote_pinnacle_flat(p["bookmakers"])
+        if quote_flat:
+            prev_flat = vecchio_snap.get(event_id, {}).get("quote", {})
+            for esito_k, q_now in quote_flat.items():
+                q_prev = prev_flat.get(esito_k)
+                if q_prev and q_prev > 1.0 and q_now > 1.0:
+                    drop_pct = ((q_prev - q_now) / q_prev) * 100.0
+                    if drop_pct >= DROPPING_ODDS_PCT:
+                        dropping_globali.append((
+                            drop_pct,
+                            f"[{camp['nome'].upper()}] {casa} - {trasferta} ({orario_it}) | {esito_k}: {q_prev:.2f} → {q_now:.2f} (-{drop_pct:.1f}%)"
+                        ))
+            nuovo_snap[event_id] = {
+                "commence_time": p["commence_time"],
+                "quote": quote_flat,
+            }
+
         for esito, (prob_reale, _) in fair_probs.items():
             key = (event_id, esito)
             if key in chiavi_esistenti and chiavi_esistenti[key].get("stato") == "PENDING":
@@ -662,55 +664,45 @@ for camp in CAMPIONATI:
         if not (MIN_ORE_PREMATCH <= ore_mancanti <= MAX_ORE_PREMATCH):
             continue
 
-        # --- RADAR EMERGENZE PRE-MATCH (max 3 per ogni campionato) ---
+        # --- RADAR EMERGENZE (U/O 2.5 + RISCHIO TRAPPOLA + BTTS SÌ) ---
         if alert_questa_lega < MAX_ALERT_PER_LEGA:
             news_match = cerca_news_partita(casa, trasferta, lang=lang, max_news=3)
             critiche = [(t, l) for t, l in news_match if titolo_critico(t, lang)]
             if critiche:
                 titolo_orig, link_art = critiche[0]
                 titolo_it = traduci_in_italiano(titolo_orig) if lang != "it" else titolo_orig
-                pin_1x2 = estrai_quote_pinnacle_1x2(p["bookmakers"], casa, trasferta)
+                righe_pin, q_raw_1x2 = estrai_quote_pinnacle_radar(p["bookmakers"], casa, trasferta)
+                if len(emergenze_radar) < MAX_BTTS_RADAR:
+                    btts_txt, cred_btts = estrai_btts_pinnacle(camp["odds_key"], event_id)
+                    if cred_btts:
+                        crediti_rimasti = cred_btts
+                    if btts_txt:
+                        righe_pin.append(btts_txt)
+                trappola = verifica_trappola_favorita(titolo_orig, casa, trasferta, q_raw_1x2)
                 emergenze_radar.append({
                     "campionato": camp["nome"].upper(),
                     "partita": f"{casa} - {trasferta}",
                     "orario": orario_it,
-                    "pinnacle": pin_1x2,
+                    "righe_pin": righe_pin,
+                    "trappola": trappola,
                     "titolo": titolo_it,
                     "link": link_art,
                 })
                 alert_questa_lega += 1
 
         best_soft = estrai_migliori_soft(p["bookmakers"], fair_probs)
-
         for esito, (quota_soft, bm_name) in best_soft.items():
             if not (MIN_QUOTA <= quota_soft <= MAX_QUOTA):
                 continue
-
             prob_reale, tipo_mercato = fair_probs[esito]
             quota_fair = 1.0 / prob_reale
             ev = (prob_reale * quota_soft) - 1.0
 
             if MIN_EV <= ev <= MAX_EV:
                 stake = calcola_quarter_kelly(prob_reale, quota_soft)
-                st_c = trova_stats(casa, classifica)
-                st_t = trova_stats(trasferta, classifica)
-
-                extra_lines = []
-                if st_c and st_t:
-                    extra_lines.append(
-                        f"Classifica: {st_c['rank']}° ({st_c['form']}) vs {st_t['rank']}° ({st_t['form']})"
-                    )
-                    pois = stima_poisson(st_c, st_t, media_lega)
-                    if pois:
-                        lam_c, lam_t, p_o25 = pois
-                        extra_lines.append(f"Poisson: {lam_c:.1f} - {lam_t:.1f} | O2.5: {p_o25:.0f}%")
-
                 giocate_ev.append({
                     "campionato": camp["nome"].upper(),
                     "lang": lang,
-                    "league_id": camp["api_football_id"],
-                    "home_id": st_c["id"] if st_c else None,
-                    "away_id": st_t["id"] if st_t else None,
                     "partita": f"{casa} - {trasferta}",
                     "orario": orario_it,
                     "tipo": tipo_mercato,
@@ -720,9 +712,7 @@ for camp in CAMPIONATI:
                     "fair": quota_fair,
                     "ev": ev * 100.0,
                     "stake": stake,
-                    "extra": extra_lines,
                 })
-
                 key = (event_id, esito)
                 if key not in chiavi_esistenti:
                     nuova_riga = {
@@ -749,10 +739,23 @@ for camp in CAMPIONATI:
                     storico.append(nuova_riga)
                     chiavi_esistenti[key] = nuova_riga
                     nuove_salvate += 1
+            # --- PUNTO 4: FASCIA QUASI +EV (0% -> +2%, NON salvata nel CSV) ---
+            elif QUASI_EV_MIN <= ev < MIN_EV:
+                quasi_ev.append({
+                    "campionato": camp["nome"].upper(),
+                    "partita": f"{casa} - {trasferta}",
+                    "orario": orario_it,
+                    "tipo": tipo_mercato,
+                    "esito": esito,
+                    "quota": quota_soft,
+                    "bm": bm_name,
+                    "fair": quota_fair,
+                    "ev": ev * 100.0,
+                })
 
 salva_storico(storico)
+salva_snapshot(nuovo_snap)
 
-# Ordina per EV, filtro anti-doppia giocata sullo stesso match e limite esposizione giornaliera
 giocate_ev.sort(key=lambda x: x["ev"], reverse=True)
 partite_viste = set()
 uniche = []
@@ -769,16 +772,7 @@ for g in uniche:
         esposizione += g["stake"]
 giocate_ev = giocate_filtrate
 
-check_inf = 0
 for g in giocate_ev[:10]:
-    inf_c = inf_t = None
-    if USE_API_FOOTBALL and g["league_id"] and check_inf < 5:
-        inf_c = conta_infortuni_calcio(g["league_id"], g["home_id"])
-        inf_t = conta_infortuni_calcio(g["league_id"], g["away_id"])
-        if inf_c is not None and inf_t is not None and (inf_c > 0 or inf_t > 0):
-            g["extra"].append(f"Assenze recenti (10gg): Casa {inf_c} | Trasf {inf_t}")
-        check_inf += 1
-
     drop_pct = 0.0
     for r_st in storico:
         if r_st.get("partita") == g["partita"] and r_st.get("esito") == g["esito"]:
@@ -790,14 +784,10 @@ for g in giocate_ev[:10]:
             except ValueError:
                 pass
             break
-
     casa_nome, trasf_nome = g["partita"].split(" - ", 1)
     squadra_target = trasf_nome if trasf_nome.lower() in g["esito"].lower() else casa_nome
-    inf_target = inf_t if squadra_target == trasf_nome else inf_c
     news_items = cerca_news_partita(casa_nome, trasf_nome, lang=g["lang"], max_news=2)
-    g["sync"] = calcola_pronostico_sincronizzato(
-        g["ev"], drop_pct, news_items, squadra_target, lang=g["lang"], inf_target=inf_target
-    )
+    g["sync"] = calcola_pronostico_sincronizzato(g["ev"], drop_pct, news_items, squadra_target, lang=g["lang"])
 
 oggi_str = datetime.now(FUSO_IT).strftime("%d/%m/%Y")
 righe = [f"<b>REPORT +EV {oggi_str}</b>"]
@@ -806,7 +796,7 @@ righe.append(f"Archivio CSV: +{nuove_salvate} nuove | {chiuse_ora} chiuse oggi")
 righe.append("")
 
 if not giocate_ev:
-    righe.append("Nessuna giocata con valore (+EV) trovata oggi.")
+    righe.append("Nessuna giocata con valore (+EV ≥2%) trovata oggi.")
 else:
     righe.append(f"<b>PRONOSTICI SINCRONIZZATI ({len(giocate_ev)}):</b>")
     for g in giocate_ev[:10]:
@@ -816,14 +806,24 @@ else:
         righe.append(f"[{html.escape(g['campionato'])}] {html.escape(g['partita'])} ({g['orario']})")
         righe.append(f"{html.escape(g['tipo'])} | {html.escape(g['esito'])} @ {g['quota']:.2f} ({html.escape(g['bm'])})")
         righe.append(f"Fair: {g['fair']:.2f} | EV: +{g['ev']:.1f}% | Stake: {g['stake']:.2f}% ({g['stake'] * BANKROLL_EURO / 100.0:.2f} €)")
-        for line in g["extra"]:
-            righe.append(html.escape(line))
         for n in s["note"]:
             righe.append(f"• {html.escape(n)}")
         for t in s["news"]:
             righe.append(f"📰 {html.escape(t)}")
 
-# --- SEZIONE RADAR EMERGENZE ---
+# --- BOX QUASI +EV ---
+if quasi_ev:
+    quasi_ev.sort(key=lambda x: x["ev"], reverse=True)
+    righe.append("")
+    righe.append(f"👀 <b>FASCIA QUASI +EV (0% → +2%, extra CSV):</b>")
+    for q in quasi_ev[:5]:
+        righe.append(
+            f"• [{html.escape(q['campionato'])}] {html.escape(q['partita'])} ({q['orario']}) | "
+            f"{html.escape(q['esito'])} @ {q['quota']:.2f} ({html.escape(q['bm'])}) | "
+            f"Fair {q['fair']:.2f} | EV +{q['ev']:.1f}%"
+        )
+
+# --- RADAR EMERGENZE ---
 righe.append("")
 if not emergenze_radar:
     righe.append("🚨 <b>RADAR EMERGENZE:</b> nessuna notizia critica (24h).")
@@ -832,32 +832,22 @@ else:
     for em in emergenze_radar:
         righe.append("")
         righe.append(f"• <b>[{html.escape(em['campionato'])}] {html.escape(em['partita'])}</b> ({em['orario']})")
-        righe.append(f"  Pinnacle: {html.escape(em['pinnacle'])}")
+        if em["trappola"]:
+            righe.append(f"  <b>{html.escape(em['trappola'])}</b>")
+        for rp in em["righe_pin"]:
+            righe.append(f"  {html.escape(rp)}")
         righe.append(f"  📰 {html.escape(em['titolo'])}")
         if em["link"]:
             safe_url = html.escape(em["link"], quote=True)
             righe.append(f'  🔗 <a href="{safe_url}">Leggi articolo</a>')
 
-alerts = []
-for r in storico:
-    if r.get("stato") != "PENDING":
-        continue
-    try:
-        fi = float(r.get("fair_iniziale") or 0)
-        cf = float(r.get("closing_fair") or 0)
-    except (TypeError, ValueError):
-        continue
-    if fi > 1.0 and cf > 1.0:
-        drop_pct = ((fi - cf) / fi) * 100.0
-        if drop_pct >= DROPPING_ODDS_PCT:
-            alerts.append((drop_pct, f"[{r.get('campionato')}] {r.get('partita')} | {r.get('esito')}: {fi:.2f} -> {cf:.2f} (-{drop_pct:.1f}%)"))
-
-if alerts:
-    alerts.sort(key=lambda x: x[0], reverse=True)
+# --- DROPPING ODDS GLOBALE ---
+if dropping_globali:
+    dropping_globali.sort(key=lambda x: x[0], reverse=True)
     righe.append("")
-    righe.append(f"<b>ALERT DROPPING ODDS (&gt;={DROPPING_ODDS_PCT:g}%):</b>")
-    for _, txt in alerts[:10]:
-        righe.append(html.escape(txt))
+    righe.append(f"📉 <b>DROPPING ODDS GLOBALI (&gt;={DROPPING_ODDS_PCT:g}%):</b>")
+    for _, txt in dropping_globali[:8]:
+        righe.append(f"• {html.escape(txt)}")
 
 stats = calcola_statistiche(storico)
 pending_tot = sum(1 for r in storico if r.get("stato") == "PENDING")
