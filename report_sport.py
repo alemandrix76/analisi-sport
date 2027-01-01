@@ -21,7 +21,7 @@ ORA_UTC = datetime.now(timezone.utc)
 SHARP_BOOKMAKER = "pinnacle"
 BOOKMAKER_WHITELIST = ["william hill", "888sport", "codere", "marathon", "unibet", "betsson", "betclic"]
 MIN_EV = 0.02                # soglia minima +EV (+2%)
-MIN_ORE_PREMATCH = 0.33      # ~20 min prima del calcio d'inizio
+MIN_ORE_PREMATCH = 0.0       # prende anche le partite a pochi minuti dal fischio d'inizio
 MAX_ORE_PREMATCH = 48.0      # max 48 ore prima
 MAX_BTTS_MATCH = 3           # max partite controllate per giro (1 credito/partita)
 
