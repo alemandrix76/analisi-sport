@@ -17,19 +17,20 @@ TG_CHAT_ID = get_secret("TELEGRAM_CHAT_ID")
 FUSO_IT = ZoneInfo("Europe/Rome")
 ORA_UTC = datetime.now(timezone.utc)
 
-# --- PARAMETRI ---
+# --- PARAMETRI DASHBOARD ALTA PROBABILITÀ ---
 SHARP_BOOKMAKER = "pinnacle"
 BOOKMAKER_WHITELIST = ["william hill", "888sport", "codere", "marathon", "unibet", "betsson", "betclic"]
-MIN_EV = 0.02                # soglia minima +EV (+2%)
-MIN_ORE_PREMATCH = 0.0       # prende anche le partite a pochi minuti dal fischio d'inizio
-MAX_ORE_PREMATCH = 48.0      # max 48 ore prima
+
+MIN_PROB_PCT = 52.0          # mostra solo gare con almeno 52% di probabilità reale (Goal Sì)
+MIN_ORE_PREMATCH = 0.0       # prende anche gare vicine al fischio d'inizio
+MAX_ORE_PREMATCH = 48.0      # guarda fino a 48 ore avanti
 MAX_BTTS_MATCH = 3           # max partite controllate per giro (1 credito/partita)
 
-# Metti per primo il campionato che vuoi prioritario (qui Championship)
+# Ordine di priorità dei campionati
 CAMPIONATI = [
-    {"nome": "Championship", "odds_key": "soccer_efl_champ"},
-    {"nome": "Premier League", "odds_key": "soccer_epl"},
     {"nome": "Serie A", "odds_key": "soccer_italy_serie_a"},
+    {"nome": "Premier League", "odds_key": "soccer_epl"},
+    {"nome": "Championship", "odds_key": "soccer_efl_champ"},
     {"nome": "Serie B", "odds_key": "soccer_italy_serie_b"},
     {"nome": "Bundesliga 1", "odds_key": "soccer_germany_bundesliga"},
 ]
@@ -51,6 +52,14 @@ def rimuovi_margine_power(prices):
     probs = [r ** k for r in raw]
     total = sum(probs)
     return [pr / total for pr in probs]
+
+
+def fascia_probabilita(prob_pct):
+    if prob_pct >= 60.0:
+        return "🟢 ALTA"
+    elif prob_pct >= 55.0:
+        return "🟡 BUONA"
+    return "⚪ DISCRETA"
 
 
 def controlla_btts_evento(odds_key, event_id):
@@ -101,14 +110,10 @@ def controlla_btts_evento(odds_key, event_id):
         if q_pin_yes is None or pr_fair_yes is None:
             return None, cred
 
-        q_fair = 1.0 / pr_fair_yes
-        q_soglia = q_fair * (1.0 + MIN_EV)
         return {
             "q_pin": q_pin_yes,
-            "q_fair": q_fair,
-            "q_soglia": q_soglia,
-            "best_soft": best_soft,
             "prob_pct": pr_fair_yes * 100.0,
+            "best_soft": best_soft,
         }, cred
     except Exception:
         return None, None
@@ -149,7 +154,6 @@ for camp in CAMPIONATI:
     except Exception:
         continue
 
-    # Ordina per orario più vicino
     eventi.sort(key=lambda x: x.get("commence_time", ""))
 
     for ev in eventi:
@@ -164,7 +168,7 @@ for camp in CAMPIONATI:
         controllate += 1
         if cred:
             crediti_rimasti = cred
-        if not info:
+        if not info or info["prob_pct"] < MIN_PROB_PCT:
             continue
 
         orario_it = start_dt.astimezone(FUSO_IT).strftime("%d/%m %H:%M")
@@ -175,29 +179,34 @@ for camp in CAMPIONATI:
             **info,
         })
 
-# Ordina per probabilità stimata decrescente
+# Ordina dalla probabilità più alta alla più bassa
 risultati.sort(key=lambda x: x["prob_pct"], reverse=True)
 
 oggi_str = datetime.now(FUSO_IT).strftime("%d/%m %H:%M")
-righe = [f"<b>⚽ GOAL (SÌ) — {oggi_str}</b>", ""]
+righe = [
+    f"<b>📊 DASHBOARD GOAL (SÌ) — {oggi_str}</b>",
+    f"Filtro: probabilità reale ≥ {MIN_PROB_PCT:.0f}% (ordinate per riuscita)",
+    "",
+]
 
 if not risultati:
-    righe.append("Nessuna partita con quota Goal (Sì) su Pinnacle nelle prossime 48h.")
+    righe.append("Nessuna partita sopra soglia di probabilità tra quelle controllate.")
 else:
-    for item in risultati:
-        righe.append(f"• <b>[{html.escape(item['campionato'])}] {html.escape(item['partita'])}</b> ({item['orario']})")
+    for i, item in enumerate(risultati, start=1):
+        badge = fascia_probabilita(item["prob_pct"])
         righe.append(
-            f"  Pinnacle: <b>{item['q_pin']:.2f}</b> | Prob.: {item['prob_pct']:.1f}% | "
-            f"🎯 Soglia +EV: <b>≥{item['q_soglia']:.2f}</b>"
+            f"{i}. {badge} — <b>{item['prob_pct']:.1f}%</b>\n"
+            f"   [{html.escape(item['campionato'])}] <b>{html.escape(item['partita'])}</b> ({item['orario']})"
         )
-        if item["best_soft"]:
-            q_s, bm = item["best_soft"]
-            ev_pct = ((q_s / item["q_fair"]) - 1.0) * 100.0
-            tag = "✅ +EV" if ev_pct >= MIN_EV * 100 else "—"
-            righe.append(f"  Miglior soft: {q_s:.2f} ({html.escape(bm)}) | EV {ev_pct:+.1f}% {tag}")
+        soft_txt = (
+            f" | Miglior soft: {item['best_soft'][0]:.2f} ({html.escape(item['best_soft'][1])})"
+            if item["best_soft"]
+            else ""
+        )
+        righe.append(f"   Pinnacle: {item['q_pin']:.2f}{soft_txt}")
         righe.append("")
 
-righe.append(f"Crediti rimasti: {crediti_rimasti}")
+righe.append(f"Partite controllate: {controllate}/{MAX_BTTS_MATCH} | Crediti rimasti: {crediti_rimasti}")
 messaggio = "\n".join(righe)
 print(messaggio)
 invia_telegram(messaggio)
