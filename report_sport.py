@@ -19,7 +19,6 @@ ORA_UTC = datetime.now(timezone.utc)
 
 # --- PARAMETRI DASHBOARD ALTA PROBABILITÀ ---
 SHARP_BOOKMAKER = "pinnacle"
-BOOKMAKER_WHITELIST = ["william hill", "888sport", "codere", "marathon", "unibet", "betsson", "betclic"]
 
 MIN_PROB_PCT = 55.0
 MIN_ORE_PREMATCH = 0.0       # prende anche gare vicine al fischio d'inizio
@@ -80,13 +79,11 @@ def controlla_btts_evento(odds_key, event_id):
             return None, cred
 
         data = r.json()
-        q_pin_yes = None
         pr_fair_yes = None
-        best_soft = None  # (quota, nome_bookmaker)
 
         for bm in data.get("bookmakers", []):
-            key = bm.get("key", "")
-            title = bm.get("title", "")
+            if bm.get("key", "") != SHARP_BOOKMAKER:
+                continue
             for m in bm.get("markets", []):
                 if m.get("key") != "btts":
                     continue
@@ -94,27 +91,15 @@ def controlla_btts_evento(odds_key, event_id):
                 if len(outs) != 2:
                     continue
 
-                if key == SHARP_BOOKMAKER:
-                    probs = rimuovi_margine_power([o["price"] for o in outs])
-                    for o, pr in zip(outs, probs):
-                        if o.get("name") == "Yes":
-                            q_pin_yes = float(o["price"])
-                            pr_fair_yes = pr
-                elif any(b in title.lower() for b in BOOKMAKER_WHITELIST):
-                    for o in outs:
-                        if o.get("name") == "Yes":
-                            p = float(o["price"])
-                            if not best_soft or p > best_soft[0]:
-                                best_soft = (p, title)
+                probs = rimuovi_margine_power([o["price"] for o in outs])
+                for o, pr in zip(outs, probs):
+                    if o.get("name") == "Yes":
+                        pr_fair_yes = pr
 
-        if q_pin_yes is None or pr_fair_yes is None:
+        if pr_fair_yes is None:
             return None, cred
 
-        return {
-            "q_pin": q_pin_yes,
-            "prob_pct": pr_fair_yes * 100.0,
-            "best_soft": best_soft,
-        }, cred
+        return {"prob_pct": pr_fair_yes * 100.0}, cred
     except Exception:
         return None, None
 
@@ -184,26 +169,21 @@ risultati.sort(key=lambda x: x["prob_pct"], reverse=True)
 
 oggi_str = datetime.now(FUSO_IT).strftime("%d/%m %H:%M")
 righe = [
-    f"<b>📊 DASHBOARD GOAL (SÌ) — {oggi_str}</b>",
-    f"Filtro: probabilità reale ≥ {MIN_PROB_PCT:.0f}% (ordinate per riuscita)",
+    f"<b>📊 PRONOSTICI GOAL (SÌ) — {oggi_str}</b>",
+    f"Filtro: probabilità reale ≥ {MIN_PROB_PCT:.0f}%",
     "",
 ]
 
 if not risultati:
-    righe.append("Nessuna partita sopra soglia di probabilità tra quelle controllate.")
+    righe.append("Nessuna partita sopra soglia tra quelle controllate.")
 else:
     for i, item in enumerate(risultati, start=1):
         badge = fascia_probabilita(item["prob_pct"])
         righe.append(
             f"{i}. {badge} — <b>{item['prob_pct']:.1f}%</b>\n"
-            f"   [{html.escape(item['campionato'])}] <b>{html.escape(item['partita'])}</b> ({item['orario']})"
+            f"   [{html.escape(item['campionato'])}] <b>{html.escape(item['partita'])}</b> ({item['orario']})\n"
+            f"   Pronostico: <b>Entrambe segnano: SÌ</b>"
         )
-        soft_txt = (
-            f" | Miglior soft: {item['best_soft'][0]:.2f} ({html.escape(item['best_soft'][1])})"
-            if item["best_soft"]
-            else ""
-        )
-        righe.append(f"   Pinnacle: {item['q_pin']:.2f}{soft_txt}")
         righe.append("")
 
 righe.append(f"Partite controllate: {controllate}/{MAX_BTTS_MATCH} | Crediti rimasti: {crediti_rimasti}")
