@@ -1,4 +1,5 @@
 import csv
+import html
 import math
 import os
 import requests
@@ -41,7 +42,7 @@ DROPPING_ODDS_PCT = 5.0
 MIN_ORE_PREMATCH = 0.33      # ~20 minuti minimi prima del calcio d'inizio
 MAX_ORE_PREMATCH = 48.0      # massimo 48 ore prima
 MAX_ESPOSIZIONE_GIORNO = 20.0
-MAX_ALERT_EMERGENZE = 10     # massimo alert nel Radar Emergenze su Telegram
+MAX_ALERT_PER_LEGA = 3       # massimo alert per singolo campionato nel Radar Emergenze
 
 CAMPIONATI = [
     {"nome": "Premier League", "odds_key": "soccer_epl", "api_football_id": 39, "lang": "en"},
@@ -81,6 +82,26 @@ KEYWORDS_RISCHIO_IT = [
     "infortun", "squalificat", "assent", "indisponibil", "emergenz",
     "forfait", "rischi", "dubbio", "fuori", "ko ", "fermat",
 ]
+
+
+def traduci_in_italiano(testo):
+    """Traduce un titolo in italiano usando l'endpoint pubblico gratuito (fallback: originale)."""
+    if not testo:
+        return testo
+    try:
+        r = requests.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": "auto", "tl": "it", "dt": "t", "q": testo},
+            timeout=6,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            tradotto = "".join(parte[0] for parte in data[0] if parte and parte[0])
+            if tradotto.strip():
+                return tradotto.strip()
+    except Exception:
+        pass
+    return testo
 
 
 def carica_storico():
@@ -491,7 +512,6 @@ def calcola_pronostico_sincronizzato(ev_pct, drop_pct, news_items, squadra_targe
     score = 0
     note = []
 
-    # 1. Base matematica (EV) - max 50 pt
     if ev_pct >= 6.0:
         score += 50
     elif ev_pct >= 3.5:
@@ -501,7 +521,6 @@ def calcola_pronostico_sincronizzato(ev_pct, drop_pct, news_items, squadra_targe
     else:
         return None
 
-    # 2. Conferma di mercato (dropping odds) - max 25 pt
     if drop_pct >= 5.0:
         score += 25
         note.append(f"Sharp in forte calo (-{drop_pct:.1f}%)")
@@ -512,7 +531,6 @@ def calcola_pronostico_sincronizzato(ev_pct, drop_pct, news_items, squadra_targe
         score -= 15
         note.append(f"ATTENZIONE: quota in salita (+{abs(drop_pct):.1f}%)")
 
-    # 3. Check news/infortuni - max 25 pt
     rischio_news = False
     for titolo, _ in news_items:
         if titolo_critico(titolo, lang) and squadra_target.lower() in titolo.lower():
@@ -545,8 +563,36 @@ def calcola_pronostico_sincronizzato(ev_pct, drop_pct, news_items, squadra_targe
         "semaforo": semaforo,
         "verdetto": verdetto,
         "note": note,
-        "news": [t for t, _ in news_items[:2]],
+        "news": [traduci_in_italiano(t) if lang != "it" else t for t, _ in news_items[:2]],
     }
+
+
+def invia_telegram_html(righe_html):
+    """Divide il messaggio per righe così non spezza mai i tag HTML <a href='...'>."""
+    blocchi = []
+    corrente = ""
+    for riga in righe_html:
+        aggiunta = riga + "\n"
+        if len(corrente) + len(aggiunta) > 3800 and corrente:
+            blocchi.append(corrente.rstrip())
+            corrente = aggiunta
+        else:
+            corrente += aggiunta
+    if corrente.strip():
+        blocchi.append(corrente.rstrip())
+
+    for b in blocchi:
+        tg_resp = requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+            json={
+                "chat_id": TG_CHAT_ID,
+                "text": b,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=10,
+        )
+        print("Invio Telegram:", "OK" if tg_resp.status_code == 200 else tg_resp.text)
 
 
 storico = carica_storico()
@@ -565,6 +611,8 @@ if cred_scores != "?":
 
 for camp in CAMPIONATI:
     lang = camp.get("lang", "en")
+    alert_questa_lega = 0
+
     r = requests.get(
         f"https://api.the-odds-api.com/v4/sports/{camp['odds_key']}/odds",
         params={
@@ -614,20 +662,23 @@ for camp in CAMPIONATI:
         if not (MIN_ORE_PREMATCH <= ore_mancanti <= MAX_ORE_PREMATCH):
             continue
 
-        # --- RADAR EMERGENZE PRE-MATCH (indipendente dal filtro +EV) ---
-        if len(emergenze_radar) < MAX_ALERT_EMERGENZE:
+        # --- RADAR EMERGENZE PRE-MATCH (max 3 per ogni campionato) ---
+        if alert_questa_lega < MAX_ALERT_PER_LEGA:
             news_match = cerca_news_partita(casa, trasferta, lang=lang, max_news=3)
             critiche = [(t, l) for t, l in news_match if titolo_critico(t, lang)]
             if critiche:
+                titolo_orig, link_art = critiche[0]
+                titolo_it = traduci_in_italiano(titolo_orig) if lang != "it" else titolo_orig
                 pin_1x2 = estrai_quote_pinnacle_1x2(p["bookmakers"], casa, trasferta)
                 emergenze_radar.append({
                     "campionato": camp["nome"].upper(),
                     "partita": f"{casa} - {trasferta}",
                     "orario": orario_it,
                     "pinnacle": pin_1x2,
-                    "titolo": critiche[0][0],
-                    "link": critiche[0][1],
+                    "titolo": titolo_it,
+                    "link": link_art,
                 })
+                alert_questa_lega += 1
 
         best_soft = estrai_migliori_soft(p["bookmakers"], fair_probs)
 
@@ -749,7 +800,7 @@ for g in giocate_ev[:10]:
     )
 
 oggi_str = datetime.now(FUSO_IT).strftime("%d/%m/%Y")
-righe = [f"REPORT +EV {oggi_str}"]
+righe = [f"<b>REPORT +EV {oggi_str}</b>"]
 righe.append(f"Gare analizzate: {partite_analizzate} (con Pinnacle: {partite_con_pinnacle})")
 righe.append(f"Archivio CSV: +{nuove_salvate} nuove | {chiuse_ora} chiuse oggi")
 righe.append("")
@@ -757,34 +808,35 @@ righe.append("")
 if not giocate_ev:
     righe.append("Nessuna giocata con valore (+EV) trovata oggi.")
 else:
-    righe.append(f"PRONOSTICI SINCRONIZZATI ({len(giocate_ev)}):")
+    righe.append(f"<b>PRONOSTICI SINCRONIZZATI ({len(giocate_ev)}):</b>")
     for g in giocate_ev[:10]:
         s = g.get("sync") or {"semaforo": "⚪", "score": 0, "verdetto": "-", "note": [], "news": []}
         righe.append("")
-        righe.append(f"{s['semaforo']} ({s['score']}/100) — {s['verdetto']}")
-        righe.append(f"[{g['campionato']}] {g['partita']} ({g['orario']})")
-        righe.append(f"{g['tipo']} | {g['esito']} @ {g['quota']:.2f} ({g['bm']})")
+        righe.append(f"{s['semaforo']} ({s['score']}/100) — {html.escape(s['verdetto'])}")
+        righe.append(f"[{html.escape(g['campionato'])}] {html.escape(g['partita'])} ({g['orario']})")
+        righe.append(f"{html.escape(g['tipo'])} | {html.escape(g['esito'])} @ {g['quota']:.2f} ({html.escape(g['bm'])})")
         righe.append(f"Fair: {g['fair']:.2f} | EV: +{g['ev']:.1f}% | Stake: {g['stake']:.2f}% ({g['stake'] * BANKROLL_EURO / 100.0:.2f} €)")
         for line in g["extra"]:
-            righe.append(line)
+            righe.append(html.escape(line))
         for n in s["note"]:
-            righe.append(f"• {n}")
+            righe.append(f"• {html.escape(n)}")
         for t in s["news"]:
-            righe.append(f"📰 {t}")
+            righe.append(f"📰 {html.escape(t)}")
 
 # --- SEZIONE RADAR EMERGENZE ---
 righe.append("")
 if not emergenze_radar:
-    righe.append("🚨 RADAR EMERGENZE: nessuna notizia critica (24h).")
+    righe.append("🚨 <b>RADAR EMERGENZE:</b> nessuna notizia critica (24h).")
 else:
-    righe.append(f"🚨 RADAR EMERGENZE PRE-MATCH ({len(emergenze_radar)}):")
+    righe.append(f"🚨 <b>RADAR EMERGENZE PRE-MATCH ({len(emergenze_radar)}):</b>")
     for em in emergenze_radar:
         righe.append("")
-        righe.append(f"• [{em['campionato']}] {em['partita']} ({em['orario']})")
-        righe.append(f"  Pinnacle: {em['pinnacle']}")
-        righe.append(f"  📰 {em['titolo']}")
+        righe.append(f"• <b>[{html.escape(em['campionato'])}] {html.escape(em['partita'])}</b> ({em['orario']})")
+        righe.append(f"  Pinnacle: {html.escape(em['pinnacle'])}")
+        righe.append(f"  📰 {html.escape(em['titolo'])}")
         if em["link"]:
-            righe.append(f"  🔗 {em['link']}")
+            safe_url = html.escape(em["link"], quote=True)
+            righe.append(f'  🔗 <a href="{safe_url}">Leggi articolo</a>')
 
 alerts = []
 for r in storico:
@@ -803,14 +855,14 @@ for r in storico:
 if alerts:
     alerts.sort(key=lambda x: x[0], reverse=True)
     righe.append("")
-    righe.append(f"ALERT DROPPING ODDS (>={DROPPING_ODDS_PCT:g}%):")
+    righe.append(f"<b>ALERT DROPPING ODDS (&gt;={DROPPING_ODDS_PCT:g}%):</b>")
     for _, txt in alerts[:10]:
-        righe.append(txt)
+        righe.append(html.escape(txt))
 
 stats = calcola_statistiche(storico)
 pending_tot = sum(1 for r in storico if r.get("stato") == "PENDING")
 righe.append("")
-righe.append("STATISTICHE STORICO:")
+righe.append("<b>STATISTICHE STORICO:</b>")
 if not stats:
     righe.append(f"In attesa risultati ({pending_tot} giocate aperte).")
 else:
@@ -823,27 +875,19 @@ else:
         seg = segmenta_statistiche(storico, campo)
         if seg:
             righe.append("")
-            righe.append(titolo)
+            righe.append(f"<b>{titolo}</b>")
             for k, d in sorted(seg.items()):
                 roi_k = (d["prof"] / d["stake"] * 100.0) if d["stake"] > 0 else 0.0
                 clv_k = f"{sum(d['clv'])/len(d['clv']):+.2f}%" if d["clv"] else "n/d"
-                righe.append(f"- {k}: {d['n']} chiusi | ROI: {roi_k:+.1f}% | CLV: {clv_k}")
+                righe.append(f"- {html.escape(k)}: {d['n']} chiusi | ROI: {roi_k:+.1f}% | CLV: {clv_k}")
 
 righe.append("")
 righe.append(f"Crediti: {crediti_rimasti}")
 try:
     if int(crediti_rimasti) < 100:
-        righe.append("⚠️ ATTENZIONE: crediti API quasi esauriti (< 100)!")
+        righe.append("⚠️ ATTENZIONE: crediti API quasi esauriti (&lt; 100)!")
 except (ValueError, TypeError):
     pass
 
-messaggio = "\n".join(righe)
-print(messaggio)
-
-for i in range(0, len(messaggio), 3900):
-    tg_resp = requests.post(
-        f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-        json={"chat_id": TG_CHAT_ID, "text": messaggio[i:i+3900]},
-        timeout=10,
-    )
-    print("Invio Telegram:", "OK" if tg_resp.status_code == 200 else tg_resp.text)
+print("\n".join(righe))
+invia_telegram_html(righe)
