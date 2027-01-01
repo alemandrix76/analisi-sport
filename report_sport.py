@@ -31,7 +31,7 @@ CAMPIONATI = [
     {"nome": "Serie A", "odds_key": "soccer_italy_serie_a"},
     {"nome": "Premier League", "odds_key": "soccer_epl"},
     {"nome": "Championship", "odds_key": "soccer_efl_champ"},
-    {"nome": "Serie B", "odds_key": "soccer_italy_serie_b"},
+    {"nome": "La Liga", "odds_key": "soccer_spain_la_liga"},
     {"nome": "Bundesliga 1", "odds_key": "soccer_germany_bundesliga"},
 ]
 
