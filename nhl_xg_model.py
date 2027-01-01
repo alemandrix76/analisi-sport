@@ -216,14 +216,16 @@ if __name__ == "__main__":
                 f"  xG: {proj['away_xG']:.2f} - {proj['home_xG']:.2f} | "
                 f"Tot: <b>{proj['total_xG']:.2f}</b> | Linea mod.: <b>{proj['dynamic_line']:.1f}</b>"
             )
-
+            
             if odds:
                 diff = proj["total_xG"] - odds["line"]
                 signal = ""
                 if diff >= 0.40:
-                    signal = " 🔥 <b>Segnale Over</b>"
+                    signal = " 🟢 <b>Segnale Over</b>"
                 elif diff <= -0.40:
-                    signal = " 🧊 <b>Segnale Under</b>"
+                    signal = " 🟢 <b>Segnale Under</b>"
+                else:
+                    signal = " ⚪ Neutro"    
 
                 entry += (
                     f"\n  {odds['book']}: Linea <b>{odds['line']:.1f}</b> "
