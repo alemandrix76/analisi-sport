@@ -21,7 +21,7 @@ ORA_UTC = datetime.now(timezone.utc)
 SHARP_BOOKMAKER = "pinnacle"
 BOOKMAKER_WHITELIST = ["william hill", "888sport", "codere", "marathon", "unibet", "betsson", "betclic"]
 
-MIN_PROB_PCT = 52.0          # mostra solo gare con almeno 52% di probabilità reale (Goal Sì)
+MIN_PROB_PCT = 55.0
 MIN_ORE_PREMATCH = 0.0       # prende anche gare vicine al fischio d'inizio
 MAX_ORE_PREMATCH = 48.0      # guarda fino a 48 ore avanti
 MAX_BTTS_MATCH = 3           # max partite controllate per giro (1 credito/partita)
