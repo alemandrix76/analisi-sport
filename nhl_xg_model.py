@@ -1,5 +1,5 @@
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from io import StringIO
 from zoneinfo import ZoneInfo
 
@@ -13,6 +13,9 @@ MONEYPUCK_TEAMS_URL = (
 
 # API ufficiale NHL per il calendario giornaliero
 NHL_SCHEDULE_URL = "https://api-web.nhle.com/v1/schedule/{date}"
+
+# The Odds API per le quote NHL (totals = Over/Under)
+ODDS_API_NHL_URL = "https://api.the-odds-api.com/v4/sports/icehockey_nhl/odds/"
 
 # Eventuali differenze di sigla tra API NHL e MoneyPuck
 TEAM_MAP = {
@@ -44,33 +47,94 @@ def normalize_team(abbrev, df_index):
     return None
 
 
-def get_today_nhl_games(date_str):
+def get_upcoming_nhl_games(date_str):
     url = NHL_SCHEDULE_URL.format(date=date_str)
     response = requests.get(url, timeout=20)
     response.raise_for_status()
     data = response.json()
 
+    now_utc = datetime.now(timezone.utc)
     games = []
+
     for day in data.get("gameWeek", []):
         if day.get("date") != date_str:
             continue
         for g in day.get("games", []):
-            start_utc = g.get("startTimeUTC")
-            time_it = "TBD"
-            if start_utc:
-                dt_it = datetime.fromisoformat(start_utc.replace("Z", "+00:00")).astimezone(
-                    ZoneInfo("Europe/Rome")
-                )
-                time_it = dt_it.strftime("%d/%m %H:%M")
+            start_utc_str = g.get("startTimeUTC")
+            if not start_utc_str:
+                continue
+
+            dt_utc = datetime.fromisoformat(start_utc_str.replace("Z", "+00:00"))
+            # Filtro solo pre-match: salta le partite già iniziate
+            if dt_utc <= now_utc:
+                continue
+
+            dt_it = dt_utc.astimezone(ZoneInfo("Europe/Rome"))
+            home_info = g["homeTeam"]
+            away_info = g["awayTeam"]
+
+            home_name = f"{home_info.get('placeName', {}).get('default', '')} {home_info.get('commonName', {}).get('default', '')}".strip()
+            away_name = f"{away_info.get('placeName', {}).get('default', '')} {away_info.get('commonName', {}).get('default', '')}".strip()
 
             games.append(
                 {
-                    "home": g["homeTeam"]["abbrev"],
-                    "away": g["awayTeam"]["abbrev"],
-                    "time_it": time_it,
+                    "home": home_info["abbrev"],
+                    "away": away_info["abbrev"],
+                    "home_name": home_name.lower(),
+                    "away_name": away_name.lower(),
+                    "time_it": dt_it.strftime("%d/%m %H:%M"),
                 }
             )
     return games
+
+
+def fetch_nhl_totals_odds():
+    api_key = os.getenv("THE_ODDS_API_KEY")
+    if not api_key:
+        print("THE_ODDS_API_KEY non impostata: salto il recupero quote.")
+        return {}
+
+    params = {
+        "apiKey": api_key,
+        "regions": "eu,us",
+        "markets": "totals",
+        "oddsFormat": "decimal",
+    }
+    try:
+        response = requests.get(ODDS_API_NHL_URL, params=params, timeout=20)
+        response.raise_for_status()
+        remaining = response.headers.get("x-requests-remaining", "N/D")
+        print(f"Quote NHL recuperate. Crediti API residui: {remaining}")
+        data = response.json()
+    except Exception as e:
+        print(f"Errore recupero quote NHL: {e}")
+        return {}
+
+    odds_map = {}
+    for event in data:
+        h_name = event.get("home_team", "").lower()
+        a_name = event.get("away_team", "").lower()
+        bookmakers = event.get("bookmakers", [])
+        if not bookmakers:
+            continue
+
+        # Priorità a Pinnacle se presente, altrimenti primo bookmaker disponibile
+        chosen_bm = next((b for b in bookmakers if b.get("key") == "pinnacle"), bookmakers[0])
+        for market in chosen_bm.get("markets", []):
+            if market.get("key") != "totals":
+                continue
+            outcomes = market.get("outcomes", [])
+            over = next((o for o in outcomes if o.get("name") == "Over"), None)
+            under = next((o for o in outcomes if o.get("name") == "Under"), None)
+            if over and under and "point" in over:
+                odds_map[(a_name, h_name)] = {
+                    "book": chosen_bm.get("title", chosen_bm.get("key")),
+                    "line": float(over["point"]),
+                    "over": float(over["price"]),
+                    "under": float(under["price"]),
+                }
+                break
+    return odds_map
 
 
 def project_match_total(df, home_team, away_team):
@@ -86,11 +150,23 @@ def project_match_total(df, home_team, away_team):
     return {
         "home": home_team,
         "away": away_team,
-        "home_xG": round(home_proj, 2),
-        "away_xG": round(away_proj, 2),
-        "total_xG": round(total_xg, 2),
+        "home_xG": home_proj,
+        "away_xG": away_proj,
+        "total_xG": total_xg,
         "dynamic_line": dynamic_line,
     }
+
+
+def find_odds_for_game(odds_map, away_name, home_name):
+    if (away_name, home_name) in odds_map:
+        return odds_map[(away_name, home_name)]
+    # Fallback parziale sul nome comune (es. "penguins", "wild")
+    away_last = away_name.split()[-1] if away_name else ""
+    home_last = home_name.split()[-1] if home_name else ""
+    for (o_away, o_home), val in odds_map.items():
+        if away_last in o_away and home_last in o_home:
+            return val
+    return None
 
 
 def send_telegram_message(text):
@@ -116,15 +192,15 @@ if __name__ == "__main__":
     stats = load_nhl_xg_data()
     print(f"Dati MoneyPuck caricati per {len(stats)} squadre NHL.")
 
-    games = get_today_nhl_games(today_it)
-    print(f"Partite NHL trovate per {today_it}: {len(games)}")
+    games = get_upcoming_nhl_games(today_it)
+    print(f"Partite NHL pre-match trovate per {today_it}: {len(games)}")
 
     if not games:
-        msg = f"<b>🏒 NHL xG Report ({today_it})</b>\nNessuna partita in programma oggi."
-        print(msg)
-        send_telegram_message(msg)
+        print("Nessuna partita pre-match rimasta oggi: nessun messaggio inviato.")
     else:
-        lines = [f"<b>🏒 NHL xG Report — {today_it}</b>\n"]
+        odds_map = fetch_nhl_totals_odds()
+        lines = [f"<b>🏒 NHL xG Pre-Match — {today_it}</b>\n"]
+
         for game in games:
             home_code = normalize_team(game["home"], stats.index)
             away_code = normalize_team(game["away"], stats.index)
@@ -133,11 +209,30 @@ if __name__ == "__main__":
                 continue
 
             proj = project_match_total(stats, home_code, away_code)
-            lines.append(
+            odds = find_odds_for_game(odds_map, game["away_name"], game["home_name"])
+
+            entry = (
                 f"• <b>{game['away']} @ {game['home']}</b> ({game['time_it']})\n"
-                f"  xG: {proj['away_xG']} - {proj['home_xG']} | "
-                f"Tot: <b>{proj['total_xG']}</b> | Linea dinamica: <b>{proj['dynamic_line']}</b>"
+                f"  xG: {proj['away_xG']:.2f} - {proj['home_xG']:.2f} | "
+                f"Tot: <b>{proj['total_xG']:.2f}</b> | Linea mod.: <b>{proj['dynamic_line']:.1f}</b>"
             )
+
+            if odds:
+                diff = proj["total_xG"] - odds["line"]
+                signal = ""
+                if diff >= 0.40:
+                    signal = " 🔥 <b>Segnale Over</b>"
+                elif diff <= -0.40:
+                    signal = " 🧊 <b>Segnale Under</b>"
+
+                entry += (
+                    f"\n  {odds['book']}: Linea <b>{odds['line']:.1f}</b> "
+                    f"(O {odds['over']:.2f} / U {odds['under']:.2f}) | Δ <b>{diff:+.2f}</b>{signal}"
+                )
+            else:
+                entry += "\n  Quote O/U non disponibili"
+
+            lines.append(entry)
 
         msg = "\n".join(lines)
         print(msg)
