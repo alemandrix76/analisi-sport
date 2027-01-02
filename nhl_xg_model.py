@@ -25,6 +25,10 @@ ODDS_API_NHL_URL = "https://api.the-odds-api.com/v4/sports/icehockey_nhl/odds/"
 MIN_DIFF = 0.40
 MIN_EV_PCT = 2.0  # +EV minimo in percentuale
 
+# Parametri bet365 e cuscinetto prudente portieri non confermati
+BET365_MIN_EV = 0.03       # +3% EV minimo richiesto su bet365
+GOALIE_CUSHION = 0.25      # Margine prudente in xG (0.25 gol)
+
 # Fattore campo NHL (casa vs trasferta)
 HOME_ADV = 1.04
 AWAY_PEN = 0.96
@@ -244,6 +248,33 @@ def calc_ev_pct(p_win, p_push, decimal_odds):
     return ev * 100.0
 
 
+def bet365_min_odds_text(total_lam, side="OVER", min_ev=BET365_MIN_EV, cushion=GOALIE_CUSHION):
+    """
+    Calcola la quota minima accettabile su bet365 (2 scelte: 5.5 e 6.5, OT/SO inclusi)
+    applicando un cuscinetto prudente sui portieri non ancora confermati.
+    """
+    if side == "OVER":
+        safe_lam = max(0.5, total_lam - cushion)
+        p55, _, _ = poisson_over_under_probs(safe_lam, 5.5)
+        p65, _, _ = poisson_over_under_probs(safe_lam, 6.5)
+        min_55 = (1.0 + min_ev) / p55 if p55 > 0 else 99.0
+        min_65 = (1.0 + min_ev) / p65 if p65 > 0 else 99.0
+        return (
+            f"🎯 b365 min (+{int(min_ev * 100)}% EV, -{cushion:.2f} xG): "
+            f"O5.5 ≥ <b>{min_55:.2f}</b> | O6.5 ≥ <b>{min_65:.2f}</b>"
+        )
+
+    safe_lam = total_lam + cushion
+    _, p55, _ = poisson_over_under_probs(safe_lam, 5.5)
+    _, p65, _ = poisson_over_under_probs(safe_lam, 6.5)
+    min_55 = (1.0 + min_ev) / p55 if p55 > 0 else 99.0
+    min_65 = (1.0 + min_ev) / p65 if p65 > 0 else 99.0
+    return (
+        f"🎯 b365 min (+{int(min_ev * 100)}% EV, +{cushion:.2f} xG): "
+        f"U5.5 ≥ <b>{min_55:.2f}</b> | U6.5 ≥ <b>{min_65:.2f}</b>"
+    )
+
+
 def project_match_total(df, home_team, away_team, gsax_map, home_b2b, away_b2b):
     home = df.loc[home_team]
     away = df.loc[away_team]
@@ -357,9 +388,11 @@ if __name__ == "__main__":
             if diff >= MIN_DIFF and ev_over >= MIN_EV_PCT:
                 signal = f" 🟢 <b>OVER {odds['line']:.1f}</b>"
                 prob_ev_txt = f"Prob: {p_over * 100:.1f}% | EV: <b>{ev_over:+.1f}%</b>"
+                b365_txt = bet365_min_odds_text(proj["total_xG"], side="OVER")
             elif diff <= -MIN_DIFF and ev_under >= MIN_EV_PCT:
                 signal = f" 🟢 <b>UNDER {odds['line']:.1f}</b>"
                 prob_ev_txt = f"Prob: {p_under * 100:.1f}% | EV: <b>{ev_under:+.1f}%</b>"
+                b365_txt = bet365_min_odds_text(proj["total_xG"], side="UNDER")
             else:
                 continue
 
@@ -375,7 +408,8 @@ if __name__ == "__main__":
                 f"  xG agg.: {proj['away_xG']:.2f} - {proj['home_xG']:.2f} | "
                 f"Tot: <b>{proj['total_xG']:.2f}</b> | Δ <b>{diff:+.2f}</b>\n"
                 f"  {odds['book']}: O {odds['over']:.2f} / U {odds['under']:.2f} | {prob_ev_txt}\n"
-                f"  {signal}"
+                f"  {signal}\n"
+                f"  {b365_txt}"
             )
             lines.append(entry)
 
