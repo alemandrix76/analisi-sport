@@ -1,0 +1,40 @@
+name: Prematch Check Formazioni e Goalies
+
+on:
+  schedule:
+    # Ogni 30 minuti dalle 11:00 alle 23:59 CET (10:00 - 22:59 UTC)
+    - cron: '*/30 10-22 * * *'
+    # Ogni 30 minuti nella fascia serale NHL (23:00 - 03:59 UTC)
+    - cron: '*/30 23,0,1,2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prematch-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - run: pip install requests
+
+      - name: Controlla formazioni ufficiali e starting goalies
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python prematch_check.py
+
+      - name: Salva log controlli prematch
+        run: |
+          if [ -f prematch_checked.csv ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add prematch_checked.csv
+            git diff --staged --quiet || git commit -m "Aggiorna prematch_checked.csv"
+            git push
+          fi
