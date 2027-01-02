@@ -1,21 +1,33 @@
+import math
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
 
-# URL diretto MoneyPuck per le statistiche di squadra NHL (stagione 2026-2027)
+# URL diretti MoneyPuck (stagione 2026-2027)
 MONEYPUCK_TEAMS_URL = (
     "https://moneypuck.com/moneypuck/playerData/seasonSummary/2026/regular/teams.csv"
 )
+MONEYPUCK_GOALIES_URL = (
+    "https://moneypuck.com/moneypuck/playerData/seasonSummary/2026/regular/goalies.csv"
+)
 
-# API ufficiale NHL per il calendario giornaliero
+# API ufficiale NHL per calendario e controllo Back-to-Back
 NHL_SCHEDULE_URL = "https://api-web.nhle.com/v1/schedule/{date}"
 
 # The Odds API per le quote NHL (totals = Over/Under)
 ODDS_API_NHL_URL = "https://api.the-odds-api.com/v4/sports/icehockey_nhl/odds/"
+
+# Soglie segnale verde
+MIN_DIFF = 0.40
+MIN_EV_PCT = 2.0  # +EV minimo in percentuale
+
+# Fattore campo NHL (casa vs trasferta)
+HOME_ADV = 1.04
+AWAY_PEN = 0.96
 
 # Eventuali differenze di sigla tra API NHL e MoneyPuck
 TEAM_MAP = {
@@ -33,9 +45,58 @@ def load_nhl_xg_data(url=MONEYPUCK_TEAMS_URL):
     response.raise_for_status()
     df = pd.read_csv(StringIO(response.text))
     df = df[df["situation"] == "all"].copy()
-    df["xGF_per_game"] = df["xGoalsFor"] / df["games_played"]
-    df["xGA_per_game"] = df["xGoalsAgainst"] / df["games_played"]
-    return df[["team", "games_played", "xGF_per_game", "xGA_per_game"]].set_index("team")
+
+    # Miscela 80% xG + 20% gol reali per catturare qualità di tiro/finalizzazione
+    gp = df["games_played"].clip(lower=1)
+    xgf_pg = df["xGoalsFor"] / gp
+    xga_pg = df["xGoalsAgainst"] / gp
+    if "goalsFor" in df.columns and "goalsAgainst" in df.columns:
+        gf_pg = df["goalsFor"] / gp
+        ga_pg = df["goalsAgainst"] / gp
+        df["off_rating"] = 0.80 * xgf_pg + 0.20 * gf_pg
+        df["def_rating"] = 0.80 * xga_pg + 0.20 * ga_pg
+    else:
+        df["off_rating"] = xgf_pg
+        df["def_rating"] = xga_pg
+
+    return df[["team", "games_played", "off_rating", "def_rating"]].set_index("team")
+
+
+def load_goalie_gsax_by_team(url=MONEYPUCK_GOALIES_URL):
+    """Calcola il GSAx/60 medio pesato per squadra da MoneyPuck (con fallback sicuro)."""
+    try:
+        headers = {"User-Agent": "Mozilla/5.0"}
+        response = requests.get(url, headers=headers, timeout=20)
+        response.raise_for_status()
+        gdf = pd.read_csv(StringIO(response.text))
+        gdf = gdf[gdf["situation"] == "all"].copy()
+
+        # Colonne standard MoneyPuck: icetime (secondi), xGoals, goals, team
+        if not {"team", "icetime", "xGoals", "goals"}.issubset(gdf.columns):
+            print("Colonne goalies.csv diverse dal previsto: salto correzione portieri.")
+            return {}
+
+        gdf = gdf[gdf["icetime"] > 0].copy()
+        grouped = gdf.groupby("team", as_index=False).agg(
+            icetime=("icetime", "sum"),
+            xGoals=("xGoals", "sum"),
+            goals=("goals", "sum"),
+        )
+        # GSAx = Expected Goals Against - Goals Against (positivo = portiere migliore)
+        gsax_map = {}
+        for _, row in grouped.iterrows():
+            minutes = row["icetime"] / 60.0
+            if minutes < 120:
+                continue
+            gsax_per_60 = ((row["xGoals"] - row["goals"]) / minutes) * 60.0
+            # Limite prudente ±0.35 gol per evitare distorsioni
+            gsax_map[row["team"]] = max(-0.35, min(0.35, float(gsax_per_60)))
+
+        print(f"Dati portieri GSAx caricati per {len(gsax_map)} squadre.")
+        return gsax_map
+    except Exception as e:
+        print(f"Errore caricamento goalies.csv (proseguo senza): {e}")
+        return {}
 
 
 def normalize_team(abbrev, df_index):
@@ -45,6 +106,26 @@ def normalize_team(abbrev, df_index):
     if mapped and mapped in df_index:
         return mapped
     return None
+
+
+def get_teams_played_on_date(date_str):
+    """Restituisce l'insieme delle sigle NHL che hanno giocato nella data indicata."""
+    try:
+        url = NHL_SCHEDULE_URL.format(date=date_str)
+        response = requests.get(url, timeout=20)
+        response.raise_for_status()
+        data = response.json()
+        played = set()
+        for day in data.get("gameWeek", []):
+            if day.get("date") != date_str:
+                continue
+            for g in day.get("games", []):
+                played.add(g["homeTeam"]["abbrev"])
+                played.add(g["awayTeam"]["abbrev"])
+        return played
+    except Exception as e:
+        print(f"Errore controllo Back-to-Back per {date_str}: {e}")
+        return set()
 
 
 def get_upcoming_nhl_games(date_str):
@@ -65,7 +146,7 @@ def get_upcoming_nhl_games(date_str):
                 continue
 
             dt_utc = datetime.fromisoformat(start_utc_str.replace("Z", "+00:00"))
-            # Filtro solo pre-match: salta le partite già iniziate
+            # Filtro solo pre-match
             if dt_utc <= now_utc:
                 continue
 
@@ -118,7 +199,6 @@ def fetch_nhl_totals_odds():
         if not bookmakers:
             continue
 
-        # Priorità a Pinnacle se presente, altrimenti primo bookmaker disponibile
         chosen_bm = next((b for b in bookmakers if b.get("key") == "pinnacle"), bookmakers[0])
         for market in chosen_bm.get("markets", []):
             if market.get("key") != "totals":
@@ -137,13 +217,57 @@ def fetch_nhl_totals_odds():
     return odds_map
 
 
-def project_match_total(df, home_team, away_team):
+def poisson_pmf(lam, k):
+    return math.exp(-lam) * (lam ** k) / math.factorial(k)
+
+
+def poisson_over_under_probs(total_lam, line, max_goals=18):
+    """Calcola probabilità esatte di Over, Under e Push su linea reale (es. 6.0 o 6.5)."""
+    p_over = 0.0
+    p_under = 0.0
+    p_push = 0.0
+    for k in range(max_goals + 1):
+        pk = poisson_pmf(total_lam, k)
+        if k > line:
+            p_over += pk
+        elif k < line:
+            p_under += pk
+        else:
+            p_push += pk
+    return p_over, p_under, p_push
+
+
+def calc_ev_pct(p_win, p_push, decimal_odds):
+    """EV% tenendo conto anche dell'eventuale rimborso (push) su linee intere."""
+    p_lose = max(0.0, 1.0 - p_win - p_push)
+    ev = p_win * (decimal_odds - 1.0) - p_lose * 1.0
+    return ev * 100.0
+
+
+def project_match_total(df, home_team, away_team, gsax_map, home_b2b, away_b2b):
     home = df.loc[home_team]
     away = df.loc[away_team]
 
-    league_avg_xg = float(df["xGF_per_game"].mean())
-    home_proj = float((home["xGF_per_game"] * away["xGA_per_game"]) / league_avg_xg)
-    away_proj = float((away["xGF_per_game"] * home["xGA_per_game"]) / league_avg_xg)
+    league_avg = float(df["off_rating"].mean())
+    home_proj = float(((home["off_rating"] * away["def_rating"]) / league_avg) * HOME_ADV)
+    away_proj = float(((away["off_rating"] * home["def_rating"]) / league_avg) * AWAY_PEN)
+
+    # 2. Correzione Back-to-Back (difesa più stanca / possibile backup goalie)
+    if home_b2b:
+        home_proj -= 0.08
+        away_proj += 0.15
+    if away_b2b:
+        away_proj -= 0.08
+        home_proj += 0.15
+
+    # 3. Correzione portieri (GSAx/60: un portiere positivo riduce i gol subiti)
+    home_gsax = gsax_map.get(home_team, 0.0)
+    away_gsax = gsax_map.get(away_team, 0.0)
+    away_proj -= home_gsax * 0.50
+    home_proj -= away_gsax * 0.50
+
+    home_proj = max(1.2, home_proj)
+    away_proj = max(1.2, away_proj)
     total_xg = home_proj + away_proj
     dynamic_line = round(total_xg * 2) / 2
 
@@ -154,13 +278,14 @@ def project_match_total(df, home_team, away_team):
         "away_xG": away_proj,
         "total_xG": total_xg,
         "dynamic_line": dynamic_line,
+        "home_b2b": home_b2b,
+        "away_b2b": away_b2b,
     }
 
 
 def find_odds_for_game(odds_map, away_name, home_name):
     if (away_name, home_name) in odds_map:
         return odds_map[(away_name, home_name)]
-    # Fallback parziale sul nome comune (es. "penguins", "wild")
     away_last = away_name.split()[-1] if away_name else ""
     home_last = home_name.split()[-1] if home_name else ""
     for (o_away, o_home), val in odds_map.items():
@@ -188,9 +313,17 @@ def send_telegram_message(text):
 
 
 if __name__ == "__main__":
-    today_it = datetime.now(ZoneInfo("Europe/Rome")).strftime("%Y-%m-%d")
+    now_it = datetime.now(ZoneInfo("Europe/Rome"))
+    today_it = now_it.strftime("%Y-%m-%d")
+    yesterday_it = (now_it - timedelta(days=1)).strftime("%Y-%m-%d")
+
     stats = load_nhl_xg_data()
-    print(f"Dati MoneyPuck caricati per {len(stats)} squadre NHL.")
+    gsax_map = load_goalie_gsax_by_team()
+    played_yesterday = get_teams_played_on_date(yesterday_it)
+    print(
+        f"Dati caricati: {len(stats)} squadre | "
+        f"Squadre in B2B da ieri ({yesterday_it}): {len(played_yesterday)}"
+    )
 
     games = get_upcoming_nhl_games(today_it)
     print(f"Partite NHL pre-match trovate per {today_it}: {len(games)}")
@@ -199,7 +332,7 @@ if __name__ == "__main__":
         print("Nessuna partita pre-match rimasta oggi: nessun messaggio inviato.")
     else:
         odds_map = fetch_nhl_totals_odds()
-        lines = [f"<b>🏒 NHL xG Pre-Match — {today_it}</b>\n"]
+        lines = [f"<b>🏒 NHL xG Pro — Segnali 🟢 ({today_it})</b>\n"]
 
         for game in games:
             home_code = normalize_team(game["home"], stats.index)
@@ -208,34 +341,47 @@ if __name__ == "__main__":
                 print(f"Sigla non trovata in MoneyPuck: {game['home']} vs {game['away']}")
                 continue
 
-            proj = project_match_total(stats, home_code, away_code)
-            odds = find_odds_for_game(odds_map, game["away_name"], game["home_name"])
+            home_b2b = game["home"] in played_yesterday
+            away_b2b = game["away"] in played_yesterday
 
-            
-            
+            proj = project_match_total(stats, home_code, away_code, gsax_map, home_b2b, away_b2b)
+            odds = find_odds_for_game(odds_map, game["away_name"], game["home_name"])
             if not odds:
                 continue
 
             diff = proj["total_xG"] - odds["line"]
-            if diff >= 0.40:
-                signal = " 🟢 <b>Segnale Over</b>"
-            elif diff <= -0.40:
-                signal = " 🟢 <b>Segnale Under</b>"
+            p_over, p_under, p_push = poisson_over_under_probs(proj["total_xG"], odds["line"])
+            ev_over = calc_ev_pct(p_over, p_push, odds["over"])
+            ev_under = calc_ev_pct(p_under, p_push, odds["under"])
+
+            if diff >= MIN_DIFF and ev_over >= MIN_EV_PCT:
+                signal = f" 🟢 <b>OVER {odds['line']:.1f}</b>"
+                prob_ev_txt = f"Prob: {p_over * 100:.1f}% | EV: <b>{ev_over:+.1f}%</b>"
+            elif diff <= -MIN_DIFF and ev_under >= MIN_EV_PCT:
+                signal = f" 🟢 <b>UNDER {odds['line']:.1f}</b>"
+                prob_ev_txt = f"Prob: {p_under * 100:.1f}% | EV: <b>{ev_under:+.1f}%</b>"
             else:
                 continue
 
+            b2b_tags = []
+            if away_b2b:
+                b2b_tags.append(f"{game['away']} B2B")
+            if home_b2b:
+                b2b_tags.append(f"{game['home']} B2B")
+            b2b_txt = f" | ⚠️ {', '.join(b2b_tags)}" if b2b_tags else ""
+
             entry = (
-                f"• <b>{game['away']} @ {game['home']}</b> ({game['time_it']})\n"
-                f"  xG: {proj['away_xG']:.2f} - {proj['home_xG']:.2f} | "
-                f"Tot: <b>{proj['total_xG']:.2f}</b> | Linea mod.: <b>{proj['dynamic_line']:.1f}</b>\n"
-                f"  {odds['book']}: Linea <b>{odds['line']:.1f}</b> "
-                f"(O {odds['over']:.2f} / U {odds['under']:.2f}) | Δ <b>{diff:+.2f}</b>{signal}"
+                f"• <b>{game['away']} @ {game['home']}</b> ({game['time_it']}){b2b_txt}\n"
+                f"  xG agg.: {proj['away_xG']:.2f} - {proj['home_xG']:.2f} | "
+                f"Tot: <b>{proj['total_xG']:.2f}</b> | Δ <b>{diff:+.2f}</b>\n"
+                f"  {odds['book']}: O {odds['over']:.2f} / U {odds['under']:.2f} | {prob_ev_txt}\n"
+                f"  {signal}"
             )
             lines.append(entry)
 
         if len(lines) == 1:
-            print("Nessun segnale verde (|Δ| >= 0.40) oggi: nessun messaggio inviato.")
+            print("Nessun segnale verde (+EV e |Δ| >= 0.40) oggi: nessun messaggio inviato.")
         else:
-            msg = "\n".join(lines)
+            msg = "\n\n".join(lines)
             print(msg)
             send_telegram_message(msg)
