@@ -19,7 +19,7 @@ jobs:
       - run: pip install nba_api scipy requests pandas
       - run: python nba_model.py
         env:
-          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
       - run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
