@@ -211,31 +211,31 @@ if __name__ == "__main__":
             proj = project_match_total(stats, home_code, away_code)
             odds = find_odds_for_game(odds_map, game["away_name"], game["home_name"])
 
+            
+            
+            if not odds:
+                continue
+
+            diff = proj["total_xG"] - odds["line"]
+            if diff >= 0.40:
+                signal = " 🟢 <b>Segnale Over</b>"
+            elif diff <= -0.40:
+                signal = " 🟢 <b>Segnale Under</b>"
+            else:
+                continue
+
             entry = (
                 f"• <b>{game['away']} @ {game['home']}</b> ({game['time_it']})\n"
                 f"  xG: {proj['away_xG']:.2f} - {proj['home_xG']:.2f} | "
-                f"Tot: <b>{proj['total_xG']:.2f}</b> | Linea mod.: <b>{proj['dynamic_line']:.1f}</b>"
+                f"Tot: <b>{proj['total_xG']:.2f}</b> | Linea mod.: <b>{proj['dynamic_line']:.1f}</b>\n"
+                f"  {odds['book']}: Linea <b>{odds['line']:.1f}</b> "
+                f"(O {odds['over']:.2f} / U {odds['under']:.2f}) | Δ <b>{diff:+.2f}</b>{signal}"
             )
-            
-            if odds:
-                diff = proj["total_xG"] - odds["line"]
-                signal = ""
-                if diff >= 0.40:
-                    signal = " 🟢 <b>Segnale Over</b>"
-                elif diff <= -0.40:
-                    signal = " 🟢 <b>Segnale Under</b>"
-                else:
-                    signal = " ⚪ Neutro"    
-
-                entry += (
-                    f"\n  {odds['book']}: Linea <b>{odds['line']:.1f}</b> "
-                    f"(O {odds['over']:.2f} / U {odds['under']:.2f}) | Δ <b>{diff:+.2f}</b>{signal}"
-                )
-            else:
-                entry += "\n  Quote O/U non disponibili"
-
             lines.append(entry)
 
-        msg = "\n".join(lines)
-        print(msg)
-        send_telegram_message(msg)
+        if len(lines) == 1:
+            print("Nessun segnale verde (|Δ| >= 0.40) oggi: nessun messaggio inviato.")
+        else:
+            msg = "\n".join(lines)
+            print(msg)
+            send_telegram_message(msg)
