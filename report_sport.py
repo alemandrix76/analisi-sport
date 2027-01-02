@@ -1,14 +1,18 @@
+import csv
 import html
 import os
-import requests
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+
+import requests
+
 
 def get_secret(name):
     val = os.getenv(name)
     if val:
         return val.strip()
     raise RuntimeError(f"Secret mancante: {name}")
+
 
 ODDS_KEY = get_secret("THE_ODDS_API_KEY")
 TG_TOKEN = get_secret("TELEGRAM_TOKEN")
@@ -19,13 +23,14 @@ ORA_UTC = datetime.now(timezone.utc)
 
 # --- PARAMETRI DASHBOARD ALTA PROBABILITÀ ---
 SHARP_BOOKMAKER = "pinnacle"
+STORICO_FILE = "storico_giocate.csv"
 
-MIN_PROB_PCT = 55.0
-MIN_ORE_PREMATCH = 0.0       # prende anche gare vicine al fischio d'inizio
-MAX_ORE_PREMATCH = 48.0      # guarda fino a 48 ore avanti
-MAX_BTTS_MATCH = 3           # max partite controllate per giro (1 credito/partita)
+MIN_PROB_PCT = 55.0          # Soglia ideale per continuità (🟢 >= 60%, 🟡 55-59.9%)
+MIN_ORE_PREMATCH = 0.0       # Prende anche gare vicine al fischio d'inizio
+MAX_ORE_PREMATCH = 18.0      # Solo partite vicine al calcio d'inizio (quote più affidabili)
+MAX_BTTS_MATCH = 5           # Max partite controllate per giro (1 credito/partita)
+MIN_CREDITI_STOP = 30        # Paracadute automatico per non esaurire i crediti
 
-# Ordine di priorità dei campionati
 CAMPIONATI = [
     {"nome": "Serie A", "odds_key": "soccer_italy_serie_a"},
     {"nome": "Premier League", "odds_key": "soccer_epl"},
@@ -33,6 +38,53 @@ CAMPIONATI = [
     {"nome": "La Liga", "odds_key": "soccer_spain_la_liga"},
     {"nome": "Bundesliga 1", "odds_key": "soccer_germany_bundesliga"},
 ]
+
+
+def carica_eventi_gia_controllati(filename=STORICO_FILE):
+    """Legge gli event_id già presenti nello storico per non sprecare crediti."""
+    esistenti = set()
+    if not os.path.isfile(filename):
+        return esistenti
+    with open(filename, mode="r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            ev_id = (row.get("event_id") or "").strip()
+            if ev_id:
+                esistenti.add(ev_id)
+    return esistenti
+
+
+def salva_storico_calcio(records, filename=STORICO_FILE):
+    """Salva tutte le partite controllate in CSV (evita doppi controlli e traccia i risultati)."""
+    if not records:
+        return
+
+    fieldnames = [
+        "event_id",
+        "data_controllo",
+        "campionato",
+        "partita",
+        "orario_it",
+        "prob_pct",
+        "fascia",
+        "inviata",
+    ]
+    esistenti = carica_eventi_gia_controllati(filename)
+    file_esiste = os.path.isfile(filename)
+    nuove = 0
+
+    with open(filename, mode="a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not file_esiste:
+            writer.writeheader()
+        for rec in records:
+            if rec["event_id"] in esistenti:
+                continue
+            writer.writerow(rec)
+            esistenti.add(rec["event_id"])
+            nuove += 1
+
+    print(f"Storico Calcio aggiornato: {nuove} nuove partite salvate in {filename}.")
 
 
 def rimuovi_margine_power(prices):
@@ -118,15 +170,11 @@ def invia_telegram(testo_html):
     print("Invio Telegram:", "OK" if r.status_code == 200 else r.text)
 
 
-risultati = []
-crediti_rimasti = "?"
-controllate = 0
+# 1. Raccoglie tutti gli eventi gratuiti (/events non consuma crediti)
+gia_controllati = carica_eventi_gia_controllati()
+candidati = []
 
 for camp in CAMPIONATI:
-    if controllate >= MAX_BTTS_MATCH:
-        break
-
-    # L'endpoint /events NON consuma crediti
     try:
         ev_resp = requests.get(
             f"https://api.the-odds-api.com/v4/sports/{camp['odds_key']}/events",
@@ -139,35 +187,75 @@ for camp in CAMPIONATI:
     except Exception:
         continue
 
-    eventi.sort(key=lambda x: x.get("commence_time", ""))
-
     for ev in eventi:
-        if controllate >= MAX_BTTS_MATCH:
-            break
+        ev_id = ev.get("id")
+        if not ev_id or ev_id in gia_controllati:
+            continue
         start_dt = datetime.fromisoformat(ev["commence_time"].replace("Z", "+00:00"))
         ore_mancanti = (start_dt - ORA_UTC).total_seconds() / 3600.0
         if not (MIN_ORE_PREMATCH <= ore_mancanti <= MAX_ORE_PREMATCH):
             continue
-
-        info, cred = controlla_btts_evento(camp["odds_key"], ev["id"])
-        controllate += 1
-        if cred:
-            crediti_rimasti = cred
-        if not info or info["prob_pct"] < MIN_PROB_PCT:
-            continue
-
-        orario_it = start_dt.astimezone(FUSO_IT).strftime("%d/%m %H:%M")
-        risultati.append({
+        candidati.append({
+            "event_id": ev_id,
             "campionato": camp["nome"].upper(),
+            "odds_key": camp["odds_key"],
             "partita": f"{ev['home_team']} - {ev['away_team']}",
-            "orario": orario_it,
-            **info,
+            "start_dt": start_dt,
         })
 
-# Ordina dalla probabilità più alta alla più bassa
+# 2. Ordina globalmente per orario di inizio (prima le gare più vicine)
+candidati.sort(key=lambda x: x["start_dt"])
+
+oggi_iso = datetime.now(FUSO_IT).strftime("%Y-%m-%d %H:%M")
+oggi_str = datetime.now(FUSO_IT).strftime("%d/%m %H:%M")
+risultati = []
+record_csv = []
+crediti_rimasti = "?"
+controllate = 0
+
+for ev in candidati:
+    if controllate >= MAX_BTTS_MATCH:
+        break
+
+    info, cred = controlla_btts_evento(ev["odds_key"], ev["event_id"])
+    controllate += 1
+    if cred:
+        crediti_rimasti = cred
+
+    orario_it = ev["start_dt"].astimezone(FUSO_IT).strftime("%d/%m %H:%M")
+    if info:
+        prob_pct = info["prob_pct"]
+        inviata = prob_pct >= MIN_PROB_PCT
+        fascia = fascia_probabilita(prob_pct)
+        record_csv.append({
+            "event_id": ev["event_id"],
+            "data_controllo": oggi_iso,
+            "campionato": ev["campionato"],
+            "partita": ev["partita"],
+            "orario_it": orario_it,
+            "prob_pct": f"{prob_pct:.1f}",
+            "fascia": fascia,
+            "inviata": "SI" if inviata else "NO",
+        })
+        if inviata:
+            risultati.append({
+                "campionato": ev["campionato"],
+                "partita": ev["partita"],
+                "orario": orario_it,
+                "prob_pct": prob_pct,
+            })
+
+    # Paracadute automatico sui crediti residui
+    if cred and cred.isdigit() and int(cred) <= MIN_CREDITI_STOP:
+        print(f"Soglia di sicurezza crediti raggiunta ({cred} rimasti): stop anticipato.")
+        break
+
+# Salva storico su CSV (verrà poi committato dal workflow GitHub)
+salva_storico_calcio(record_csv)
+
+# Ordina i pronostici inviati dalla probabilità più alta alla più bassa
 risultati.sort(key=lambda x: x["prob_pct"], reverse=True)
 
-oggi_str = datetime.now(FUSO_IT).strftime("%d/%m %H:%M")
 righe = [
     f"<b>📊 PRONOSTICI GOAL (SÌ) — {oggi_str}</b>",
     f"Filtro: probabilità reale ≥ {MIN_PROB_PCT:.0f}%",
